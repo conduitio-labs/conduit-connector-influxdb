@@ -7,6 +7,10 @@ builds:
       - windows
     env:
       - CGO_ENABLED=0
+    # Stamps the tag into the binary: without it the connector reports "(devel)"
+    # as its version (sdk.YAMLSpecification overrides connector.yaml with it).
+    ldflags:
+      - "-s -w -X 'github.com/conduitio-labs/conduit-connector-influxdb.version={{ .Tag }}'"
 checksum:
   name_template: checksums.txt
 archives:
