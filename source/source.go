@@ -75,9 +75,9 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 
 	for m, keyField := range s.config.Measurements {
 		s.wg.Add(1)
-		lastTS := s.position.Measurements[m]
+		cursor := s.position.cursor(m)
 		// a new worker for a new measurement
-		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, lastTS, keyField, s.config.PollingPeriod, s.wg, s.ch, s.errCh, s.position, s.config.Retries)
+		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, cursor, keyField, s.config.PollingPeriod, s.wg, s.ch, s.errCh, s.position, s.config.Retries)
 	}
 
 	return nil
