@@ -16,13 +16,17 @@ package source_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	influxdb "github.com/conduitio-labs/conduit-connector-influxdb"
+	"github.com/conduitio-labs/conduit-connector-influxdb/source"
 	"github.com/conduitio/conduit-commons/opencdc"
+	sdk "github.com/conduitio/conduit-connector-sdk"
 	influxdb2 "github.com/influxdata/influxdb-client-go/v2"
 	"github.com/influxdata/influxdb-client-go/v2/api/write"
 )
@@ -236,5 +240,42 @@ func TestSource_StopResumeAcrossMeasurements(t *testing.T) {
 			t.Errorf("run %d: %d of %d points never delivered across stop and resume: %s", run, len(missing), len(all),
 				strings.Join(missing, ", "))
 		}
+	}
+}
+
+// TestSource_UpgradeFromV1Position: a position written by v0.1.x
+// (`{"measurements":{<m>:<time>}}`, the shape of v0.1.1's Position struct)
+// is refused at Open with a code, because it cannot say which fields were
+// read; the documented remedy, starting without a position, reads every
+// point.
+func TestSource_UpgradeFromV1Position(t *testing.T) {
+	m := fmt.Sprintf("upgrade_%d", time.Now().UnixNano())
+	all := writeGrid(t, m, []string{"a"}, []string{"field1", "field2"}, 3)
+
+	cfg := map[string]string{
+		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
+		"bucket": "conduit_test", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
+	}
+
+	v1 := opencdc.Position(fmt.Sprintf(`{"measurements":{%q:%q}}`, m, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)))
+
+	con := source.NewSource()
+	defer func() { _ = con.Teardown(context.Background()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := sdk.Util.ParseConfig(ctx, cfg, con.Config(), influxdb.Connector.NewSpecification().SourceParams); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := con.Open(ctx, v1); !errors.Is(err, source.ErrPositionV1Unverifiable) {
+		t.Fatalf("Open with a v0.1.x position: %v, want %v", err, source.ErrPositionV1Unverifiable)
+	}
+
+	got := readFor(ctx, t, openSource(ctx, t, cfg), 2*time.Second)
+	if len(got) != len(all) {
+		t.Fatalf("after a reset, read %d records, want %d", len(got), len(all))
 	}
 }
