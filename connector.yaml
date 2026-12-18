@@ -49,9 +49,9 @@ specification:
           How far back from the newest point it has read the source re-reads on
           every poll, to catch points written late with an older timestamp. A
           point written later than this behind the newest point read is never
-          read (see ordering.guarantee). A longer lookback covers later writes
-          and costs a larger query per poll and a larger position: the position
-          holds the identity of every point read within the lookback.
+          read (see ordering.guarantee). A longer lookback covers later writes and
+          costs more re-read work per poll, and more points emitted again after a
+          restart. The position's size does not depend on it.
         type: duration
         default: 5m
         validations: []

@@ -14,17 +14,20 @@ downstream resources via Conduit.
 
 The source reads each measurement in time order, across every field and series. Every poll re-reads a window of
 `lookback` (default `5m`) behind the newest point it has read, so a point written late with an older timestamp inside
-that window is still read. The position holds, per measurement, the newest point time and the identity (time, field and
-series) of every point read within the window; those points are skipped, so each point is read once. A restart resumes
-from that position: no point is skipped, and the records after the last acknowledged one are delivered again
-(at-least-once).
+that window is still read. While the source runs, it remembers the points it has emitted in that window (in memory
+only) and does not emit them again.
+
+The position holds, per measurement, only the newest point time and the points (field and series) emitted at exactly
+that time, so its size does not depend on the data rate. After a restart the source re-reads the window behind that
+time: points emitted before the restart and inside the window are emitted again (at-least-once), and no point that was
+not emitted is skipped.
 
 **You must declare how late points can be written.** Set `ordering.guarantee: within-lookback` to declare that every
 point is written no later than `lookback` behind the newest point of its measurement that the source has read. Without it
 the source refuses to start with `influxdb.source.ordering_undeclared`. A point written later than that, with a timestamp
 older than the window, is outside the guarantee and is never read: size `lookback` to the latest a write can arrive in
-your system (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each poll then reads more
-and the position grows with the number of points in one window, which matters for high-rate measurements.
+your system (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each poll then re-reads
+more points, and a restart re-emits more of them.
 
 Positions written by v0.1.0 and v0.1.1 hold only a timestamp. Those versions read one field at a time, so records of
 other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
@@ -71,8 +74,8 @@ pipelines:
           # on every poll, to catch points written late with an older timestamp.
           # A point written later than this behind the newest point read is
           # never read (see ordering.guarantee). A longer lookback covers later
-          # writes and costs a larger query per poll and a larger position: the
-          # position holds the identity of every point read within the lookback.
+          # writes and costs more re-read work per poll, and more points emitted
+          # again after a restart. The position's size does not depend on it.
           # Type: duration
           # Required: no
           lookback: "5m"

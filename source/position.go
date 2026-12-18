@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,36 +50,26 @@ var (
 	ErrResultsOutOfOrder = errors.New("influxdb.source.results_out_of_order")
 )
 
-// Cursor is a measurement's read position. Time is the newest point time
-// emitted. Done holds the identity of every point emitted with a time within
-// the lookback window, [Time - lookback, Time], as doneKey(time, recordID):
-// the source re-reads that window on every poll and skips those points, so a
-// point written late into the window is read once, a point already emitted
-// is not read again, and a resume delivers every point not covered (the
-// records after the last acknowledged one are emitted again, under
-// at-least-once). Entries older than the window are pruned, so Done is
-// bounded by the points in one window.
+// Cursor is a measurement's position: Time is the newest point time emitted,
+// and Done the identities (field and series, see recordID) of the points
+// emitted at exactly that time. Its size does not depend on the data rate.
+//
+// Each poll re-reads the lookback window [Time - lookback, now] and skips the
+// points the worker remembers emitting (in memory only). After a restart only
+// the points in Done are proven emitted: the rest of the window is re-read and
+// re-emitted, a duplicate allowed by at-least-once. Every point not yet emitted
+// that was written within the declared lateness is at or after
+// Time - lookback, so it is re-read: none is skipped.
 type Cursor struct {
 	Time time.Time `json:"time"`
 	Done []string  `json:"done,omitempty"`
 }
 
-// doneKey is a point's identity in Done: its time in Unix nanoseconds and its
-// recordID, so the same field and series at another time is another point.
+// doneKey is a point's in-memory identity: its time in Unix nanoseconds and
+// its recordID, so the same field and series at another time is another
+// point.
 func doneKey(ts time.Time, id string) string {
 	return fmt.Sprintf("%d/%s", ts.UnixNano(), id)
-}
-
-// doneKeyTime is the time part of a doneKey.
-func doneKeyTime(k string) (int64, bool) {
-	i := strings.IndexByte(k, '/')
-	if i < 0 {
-		return 0, false
-	}
-
-	n, err := strconv.ParseInt(k[:i], 10, 64)
-
-	return n, err == nil
 }
 
 // Position is the source position: one cursor per measurement. It also

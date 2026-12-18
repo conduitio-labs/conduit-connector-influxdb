@@ -89,8 +89,10 @@ func TestSource_LateWriteInWindowDeliveredOnce(t *testing.T) {
 }
 
 // TestSource_RestartMidWindowLateWrite: stop after the last record, write a
-// point late into the window, resume from the last record's position: the
-// late point is read once, and nothing acknowledged is read again.
+// point late into the window, resume from the last record's position. The
+// late point is delivered (at least once). The rest of the window may be
+// delivered again: only the points at the position's exact time are proven
+// emitted, which at-least-once allows. Nothing is lost.
 func TestSource_RestartMidWindowLateWrite(t *testing.T) {
 	m := fmt.Sprintf("latert_%d", time.Now().UnixNano())
 	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
@@ -116,8 +118,24 @@ func TestSource_RestartMidWindowLateWrite(t *testing.T) {
 	defer cancel2()
 
 	got := readFor(ctx2, t, openSourceAt(ctx2, t, cfg, first[2].Position), 2*time.Second)
-	if len(got) != 1 || got[0].Metadata["timestamp"] != late.Format(time.RFC3339Nano) {
-		t.Fatalf("after a restart and a late write: read %v, want only the late point, once", times(got))
+
+	count := map[string]int{}
+	for _, ts := range times(got) {
+		count[ts]++
+	}
+
+	if count[late.Format(time.RFC3339Nano)] < 1 {
+		t.Fatalf("after a restart and a late write: read %v, the late point is missing", times(got))
+	}
+
+	if count[first[2].Metadata["timestamp"]] != 0 {
+		t.Fatalf("the point at the position's own time was delivered again: %v", times(got))
+	}
+
+	for ts, n := range count {
+		if n > 1 {
+			t.Fatalf("%s delivered %d times after one restart, want at most once", ts, n)
+		}
 	}
 }
 
@@ -147,10 +165,10 @@ func TestSource_WriteOlderThanWindowNotDelivered(t *testing.T) {
 	}
 }
 
-// TestSource_DoneSetBoundedByWindow: after a burst of 40 points a second
-// apart, the position keeps only the points within the 3s window, not every
-// point read.
-func TestSource_DoneSetBoundedByWindow(t *testing.T) {
+// TestSource_PositionSizeConstantUnderBurst: after a burst of 40 points a
+// second apart, every record's position holds one point identity (the point
+// at the newest time), so its size does not grow with the data rate.
+func TestSource_PositionSizeConstantUnderBurst(t *testing.T) {
 	m := fmt.Sprintf("burst_%d", time.Now().UnixNano())
 	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 
@@ -161,23 +179,33 @@ func TestSource_DoneSetBoundedByWindow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	got := readFor(ctx, t, openSource(ctx, t, lookbackCfg(m, "3s")), 2*time.Second)
+	got := readFor(ctx, t, openSource(ctx, t, lookbackCfg(m, "5m")), 2*time.Second)
 	if len(got) != 40 {
 		t.Fatalf("read %d points, want 40", len(got))
 	}
 
-	var pos struct {
-		Cursors map[string]struct {
-			Done []string `json:"done"`
-		} `json:"cursors"`
+	minLen, maxLen := len(got[0].Position), len(got[0].Position)
+
+	for _, r := range got {
+		var pos struct {
+			Cursors map[string]struct {
+				Done []string `json:"done"`
+			} `json:"cursors"`
+		}
+
+		if err := json.Unmarshal(r.Position, &pos); err != nil {
+			t.Fatal(err)
+		}
+
+		if n := len(pos.Cursors[m].Done); n != 1 {
+			t.Fatalf("a position holds %d point identities, want 1: %s", n, r.Position)
+		}
+
+		minLen, maxLen = min(minLen, len(r.Position)), max(maxLen, len(r.Position))
 	}
 
-	if err := json.Unmarshal(got[len(got)-1].Position, &pos); err != nil {
-		t.Fatal(err)
-	}
-
-	if n := len(pos.Cursors[m].Done); n == 0 || n > 4 {
-		t.Fatalf("the position holds %d points for a 3s window of points 1s apart, want at most 4", n)
+	if maxLen-minLen > 8 { // only the timestamp's text varies
+		t.Fatalf("position size ranged from %d to %d bytes over the burst", minLen, maxLen)
 	}
 }
 

@@ -27,12 +27,15 @@ import (
 )
 
 type Worker struct {
-	client        influxdb.Client
-	organization  string
-	bucket        string
-	measurement   string
-	cursor        Cursor
-	done          map[string]struct{}
+	client       influxdb.Client
+	organization string
+	bucket       string
+	measurement  string
+	cursor       Cursor
+	// seen is the in-memory dedup set: doneKey of every point emitted with a
+	// time within the lookback window of cursor.Time. It is never persisted,
+	// so the position does not grow with the data rate.
+	seen          map[string]int64
 	lookback      time.Duration
 	keyField      string
 	pollingPeriod time.Duration
@@ -66,7 +69,7 @@ func NewWorker(
 		bucket:        bucket,
 		measurement:   measurement,
 		cursor:        cursor,
-		done:          make(map[string]struct{}, len(cursor.Done)),
+		seen:          make(map[string]int64, len(cursor.Done)),
 		lookback:      lookback,
 		keyField:      keyField,
 		pollingPeriod: pollingPeriod,
@@ -77,8 +80,11 @@ func NewWorker(
 		retries:       retries,
 	}
 
+	// After a restart only the points at exactly the position's time are
+	// proven emitted; the rest of the window is re-read and re-emitted
+	// (at-least-once).
 	for _, id := range cursor.Done {
-		worker.done[id] = struct{}{}
+		worker.seen[doneKey(cursor.Time, id)] = cursor.Time.UnixNano()
 	}
 
 	go worker.start(ctx)
@@ -166,18 +172,19 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 		}
 		prev = ts
 
-		key := doneKey(ts, recordID(rec))
+		id := recordID(rec)
+		key := doneKey(ts, id)
 
 		// Invariant 3: a point in the window is skipped only when this exact
 		// point (time, field and series) was already emitted.
 		// guard: window-done-set tests=TestSource_LateWriteInWindowDeliveredOnce
-		if _, done := w.done[key]; done {
+		if _, done := w.seen[key]; done {
 			continue
 		}
 
-		// The cursor after this record. It is committed only once the
-		// record is sent, so a record that was not sent is never marked done.
-		next := w.cursorAfter(ts, key)
+		// The position cursor after this record. It is committed only once
+		// the record is sent, so a record that was not sent is never covered.
+		next := w.cursorAfter(ts, id)
 
 		recKey := opencdc.StructuredData{
 			"measurement": rec.Measurement(),
@@ -200,10 +207,8 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 		}
 
 		w.cursor = next
-		w.done = make(map[string]struct{}, len(next.Done))
-		for _, k := range next.Done {
-			w.done[k] = struct{}{}
-		}
+		w.seen[key] = ts.UnixNano()
+		w.pruneSeen()
 	}
 
 	// Result.Err is nil after a complete read. Wrapping it unconditionally
@@ -216,23 +221,33 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 	return nil
 }
 
-// cursorAfter is the cursor once the point (ts, key) is emitted: Time is the
-// newest point time, and Done keeps only points within the lookback window
-// of it, plus this one.
-func (w *Worker) cursorAfter(ts time.Time, key string) Cursor {
-	next := Cursor{Time: maxTime(w.cursor.Time, ts)}
-	start := next.Time.Add(-w.lookback).UnixNano()
+// cursorAfter is the position cursor once the point (ts, id) is emitted. It
+// stays small whatever the data rate: Time is the newest point time, and Done
+// the IDs of the points emitted at exactly that time. A late point (older than
+// Time) leaves it unchanged; after a restart the window is re-read, so a late
+// point is re-emitted rather than skipped.
+func (w *Worker) cursorAfter(ts time.Time, id string) Cursor {
+	switch {
+	case ts.After(w.cursor.Time):
+		return Cursor{Time: ts, Done: []string{id}}
+	case ts.Equal(w.cursor.Time):
+		return Cursor{Time: ts, Done: append(append([]string(nil), w.cursor.Done...), id)}
+	default:
+		return w.cursor
+	}
+}
 
-	for _, k := range w.cursor.Done {
-		// guard: window-prune tests=TestSource_DoneSetBoundedByWindow
-		if n, ok := doneKeyTime(k); ok && n >= start {
-			next.Done = append(next.Done, k)
+// pruneSeen drops in-memory dedup entries older than the lookback window,
+// which the next poll no longer reads, so the set holds at most one window.
+func (w *Worker) pruneSeen() {
+	start := w.windowStart().UnixNano()
+
+	for k, n := range w.seen {
+		// guard: window-prune tests=TestWorker_SeenBoundedByWindow
+		if n < start {
+			delete(w.seen, k)
 		}
 	}
-
-	next.Done = append(next.Done, key)
-
-	return next
 }
 
 func maxTime(a, b time.Time) time.Time {
