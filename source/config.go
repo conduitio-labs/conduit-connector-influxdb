@@ -29,6 +29,10 @@ type Config struct {
 	Measurements map[string]string `json:"measurements" validate:"required"`
 	// This period is used by workers to poll for new data at regular intervals.
 	PollingPeriod time.Duration `json:"pollingPeriod" default:"5s"`
-	// The maximum number of retries of failed operations.
+	// The number of times a measurement's query is retried, one pollingPeriod
+	// apart, after it fails. The count resets after a successful poll. When
+	// the retries are used up, the source stops the pipeline with
+	// influxdb.source.polling_stopped. With the default 0, the first failed
+	// query stops the pipeline.
 	Retries int `json:"retries" default:"0"`
 }

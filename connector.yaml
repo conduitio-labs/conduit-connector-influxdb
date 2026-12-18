@@ -50,7 +50,12 @@ specification:
         default: 5s
         validations: []
       - name: retries
-        description: The maximum number of retries of failed operations.
+        description: |-
+          The number of times a measurement's query is retried, one pollingPeriod
+          apart, after it fails. The count resets after a successful poll. When
+          the retries are used up, the source stops the pipeline with
+          influxdb.source.polling_stopped. With the default 0, the first failed
+          query stops the pipeline.
         type: int
         default: "0"
         validations: []
