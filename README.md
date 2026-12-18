@@ -21,6 +21,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "influxdb"
+        type: source
         settings:
           # Bucket specifies the InfluxDB bucket for reading or writing data.
           # Type: string
@@ -114,6 +115,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "influxdb"
+        type: destination
         settings:
           # Bucket specifies the InfluxDB bucket for reading or writing data.
           # Type: string
@@ -134,7 +136,7 @@ pipelines:
           # Measurement is the measurement name to insert data into.
           # Type: string
           # Required: no
-          measurement: "{{ index .Metadata "opencdc.collection" }}"
+          measurement: "{{ index .Metadata \"opencdc.collection\" }}"
           # Maximum delay before an incomplete batch is written to the
           # destination.
           # Type: duration
