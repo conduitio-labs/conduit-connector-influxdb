@@ -36,6 +36,7 @@ type Worker struct {
 	pollingPeriod time.Duration
 	wg            *sync.WaitGroup
 	ch            chan opencdc.Record
+	errCh         chan<- error
 	position      *Position
 	retries       int
 }
@@ -52,6 +53,7 @@ func NewWorker(
 	pollingPeriod time.Duration,
 	wg *sync.WaitGroup,
 	ch chan opencdc.Record,
+	errCh chan<- error,
 	position *Position,
 	retries int,
 ) {
@@ -65,6 +67,7 @@ func NewWorker(
 		pollingPeriod: pollingPeriod,
 		wg:            wg,
 		ch:            ch,
+		errCh:         errCh,
 		position:      position,
 		retries:       retries,
 	}
@@ -79,19 +82,25 @@ func (w *Worker) start(ctx context.Context) {
 	for {
 		err := w.processRequest(ctx)
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				sdk.Logger(ctx).Debug().Msg("worker shutting down...")
+			if retries == 0 {
+				sdk.Logger(ctx).Err(err).Str("measurement", w.measurement).Msg("retries exhausted, worker shutting down")
+				// The source reports this from Read (ErrPollingStopped), so the
+				// pipeline stops instead of waiting forever for records.
+				w.errCh <- fmt.Errorf("%w: measurement %q: %w", ErrPollingStopped, w.measurement, err)
 				return
-			case <-time.After(w.pollingPeriod):
-				if retries == 0 {
-					sdk.Logger(ctx).Err(err).Msg("retries exhausted, worker shutting down...")
-					return
-				}
-				retries--
 			}
+			retries--
 		} else {
 			retries = w.retries
+		}
+
+		// Wait one polling period before the next query, after a successful
+		// poll as well as after a failed one.
+		select {
+		case <-ctx.Done():
+			sdk.Logger(ctx).Debug().Msg("worker shutting down...")
+			return
+		case <-time.After(w.pollingPeriod):
 		}
 	}
 }
@@ -109,23 +118,16 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		return fmt.Errorf("error client query: %w", err)
 	}
 
-	processed, err := w.handleResult(ctx, response)
-	if err != nil || !processed {
-		return err
-	}
-
-	return nil
+	return w.handleResult(ctx, response)
 }
 
-func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) (bool, error) {
-	var processed bool
+func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) error {
 	for response.Result.Next() {
-		processed = true
 		w.position.update(w.measurement, response.Result.Record().Time())
 		sdkPosition, err := w.position.marshal()
 		if err != nil {
-			sdk.Logger(ctx).Err(err).Msg("error marshal position")
-			continue
+			// Never skip a record: a record without a position cannot be sent.
+			return fmt.Errorf("error marshal position: %w", err)
 		}
 
 		key := opencdc.StructuredData{
@@ -136,9 +138,20 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 		metadata, payload := influxdb.ParseRecord(response.Result.Record())
 		record := sdk.Util.Source.NewRecordCreate(sdkPosition, metadata, key, payload)
 
-		w.ch <- record
+		select {
+		case w.ch <- record:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		w.lastTS = response.Result.Record().Time()
 	}
 
-	return processed, fmt.Errorf("error handling response results: %w", response.Result.Err())
+	// Result.Err is nil after a complete read. Wrapping it unconditionally
+	// made every poll fail, so with retries 0 the worker stopped after its
+	// first poll and the source went silent.
+	if err := response.Result.Err(); err != nil {
+		return fmt.Errorf("error handling response results: %w", err)
+	}
+
+	return nil
 }
