@@ -33,6 +33,11 @@ var (
 	// cannot produce that measurement's records any more, so it stops the
 	// pipeline instead of waiting forever.
 	ErrPollingStopped = errors.New("influxdb.source.polling_stopped")
+	// ErrOrderingUndeclared is returned by Open when ordering.guarantee is
+	// not set to within-lookback: a point written later than lookback behind
+	// the newest point read is never read, so the operator must declare that
+	// writes arrive within it.
+	ErrOrderingUndeclared = errors.New("influxdb.source.ordering_undeclared")
 )
 
 type Source struct {
@@ -58,6 +63,17 @@ func (s *Source) Config() sdk.SourceConfig {
 func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	sdk.Logger(ctx).Info().Msg("Opening an InfluxDB source...")
 
+	// guard: ordering-declared tests=TestSource_OrderingUndeclaredRefused
+	if s.config.OrderingGuarantee != GuaranteeWithinLookback {
+		return fmt.Errorf("%w: set ordering.guarantee: %s to declare that every point is written no later than "+
+			"lookback (%s) behind the newest point the source has read; a point written later is never read",
+			ErrOrderingUndeclared, GuaranteeWithinLookback, s.config.Lookback)
+	}
+
+	if s.config.Lookback < 0 {
+		return fmt.Errorf("%w: lookback is %s; set it to 0 or more", ErrOrderingUndeclared, s.config.Lookback)
+	}
+
 	var err error
 	s.position, err = ParseSDKPosition(position)
 	if err != nil {
@@ -77,7 +93,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		s.wg.Add(1)
 		cursor := s.position.cursor(m)
 		// a new worker for a new measurement
-		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, cursor, keyField, s.config.PollingPeriod, s.wg, s.ch, s.errCh, s.position, s.config.Retries)
+		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, cursor, keyField, s.config.PollingPeriod, s.config.Lookback, s.wg, s.ch, s.errCh, s.position, s.config.Retries)
 	}
 
 	return nil

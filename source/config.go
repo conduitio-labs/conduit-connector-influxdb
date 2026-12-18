@@ -35,4 +35,20 @@ type Config struct {
 	// influxdb.source.polling_stopped. With the default 0, the first failed
 	// query stops the pipeline.
 	Retries int `json:"retries" default:"0"`
+	// How far back from the newest point it has read the source re-reads on
+	// every poll, to catch points written late with an older timestamp. A
+	// point written later than this behind the newest point read is never
+	// read (see ordering.guarantee). A longer lookback covers later writes and
+	// costs more re-read work per poll, and more points emitted again after a
+	// restart. The position's size does not depend on it.
+	Lookback time.Duration `json:"lookback" default:"5m"`
+	// Required. Declares how points reach InfluxDB relative to the source:
+	// "within-lookback" means every point is written no later than lookback
+	// behind the newest point of its measurement the source has read. The
+	// source refuses to start without it (influxdb.source.ordering_undeclared),
+	// because a point written later than that is never read.
+	OrderingGuarantee string `json:"ordering.guarantee"`
 }
+
+// GuaranteeWithinLookback is the only ordering guarantee the source accepts.
+const GuaranteeWithinLookback = "within-lookback"

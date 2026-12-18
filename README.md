@@ -10,19 +10,31 @@ Source and destination connector for InfluxDB.<!-- /readmegen:description -->
 A source connector pulls data from InfluxDB and pushes it to
 downstream resources via Conduit.
 
-### Position and resume
+### Position, resume and late writes
 
-The source reads each measurement in time order, across every field and series. Its position holds, per measurement,
-the time of the last record it emitted and which points (field and series) at that time it already emitted. A restart
-resumes from that time, inclusive, and skips only those points: no record is skipped, and the records after the last
-acknowledged one are delivered again (at-least-once).
+The source reads each measurement in time order, across every field and series. Every poll re-reads a window of
+`lookback` (default `5m`) behind the newest point it has read, so a point written late with an older timestamp inside
+that window is still read. While the source runs, it remembers the points it has emitted in that window (in memory
+only) and does not emit them again.
+
+The position holds, per measurement, only the newest point time and the points (field and series) emitted at exactly
+that time, so its size does not depend on the data rate. After a restart the source re-reads the window behind that
+time: points emitted before the restart and inside the window are emitted again (at-least-once), and no point that was
+not emitted is skipped.
+
+**You must declare how late points can be written.** Set `ordering.guarantee: within-lookback` to declare that every
+point is written no later than `lookback` behind the newest point of its measurement that the source has read. Without it
+the source refuses to start with `influxdb.source.ordering_undeclared`. A point written later than that, with a timestamp
+older than the window, is outside the guarantee and is never read: size `lookback` to the latest a write can arrive in
+your system (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each poll then re-reads
+more points, and a restart re-emits more of them.
 
 Positions written by v0.1.0 and v0.1.1 hold only a timestamp. Those versions read one field at a time, so records of
 other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
 such a position with `influxdb.source.position_v1_unverifiable`. Reset the pipeline's position: the source then reads
 each measurement from the beginning, and records already delivered are delivered again.
 
-A record older than the cursor in a query result stops the source with `influxdb.source.results_out_of_order` instead of
+A record out of time order in a query result stops the source with `influxdb.source.results_out_of_order` instead of
 continuing.
 
 ### Configuration
@@ -58,6 +70,24 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # How far back from the newest point it has read the source re-reads
+          # on every poll, to catch points written late with an older timestamp.
+          # A point written later than this behind the newest point read is
+          # never read (see ordering.guarantee). A longer lookback covers later
+          # writes and costs more re-read work per poll, and more points emitted
+          # again after a restart. The position's size does not depend on it.
+          # Type: duration
+          # Required: no
+          lookback: "5m"
+          # Required. Declares how points reach InfluxDB relative to the source:
+          # "within-lookback" means every point is written no later than
+          # lookback behind the newest point of its measurement the source has
+          # read. The source refuses to start without it
+          # (influxdb.source.ordering_undeclared), because a point written later
+          # than that is never read.
+          # Type: string
+          # Required: no
+          ordering.guarantee: ""
           # This period is used by workers to poll for new data at regular
           # intervals.
           # Type: duration

@@ -48,12 +48,12 @@ func row(ts, value, field, host string) string {
 func newTestWorker(c Cursor) (*Worker, chan opencdc.Record) {
 	ch := make(chan opencdc.Record, 16)
 	w := &Worker{
-		measurement: "m", keyField: "host", cursor: c, done: map[string]struct{}{}, ch: ch,
+		measurement: "m", keyField: "host", cursor: c, seen: map[string]int64{}, ch: ch,
 		position: NewPosition(), wg: &sync.WaitGroup{},
 	}
 
 	for _, id := range c.Done {
-		w.done[id] = struct{}{}
+		w.seen[doneKey(c.Time, id)] = c.Time.UnixNano()
 	}
 
 	return w, ch
@@ -153,5 +153,35 @@ func TestPosition_UnsentRecordNotCovered(t *testing.T) {
 
 	if _, ok := got.Cursors["a"]; ok {
 		t.Fatalf("b's record carries a's unsent cursor: %s", carried)
+	}
+}
+
+// The in-memory dedup set holds only the points inside the lookback window,
+// and the position holds only the points at the newest time: neither grows
+// with a burst.
+func TestWorker_SeenBoundedByWindow(t *testing.T) {
+	w, ch := newTestWorker(Cursor{})
+	w.lookback = 3 * time.Second
+
+	var rows []string
+	for i := 0; i < 40; i++ {
+		rows = append(rows, row(time.Date(2026, 6, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339Nano), "1", "f1", "a"))
+	}
+
+	go func() {
+		for range ch { //nolint:revive // drain
+		}
+	}()
+
+	if err := w.handleResult(context.Background(), response(rows...)); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := len(w.seen); n == 0 || n > 4 {
+		t.Fatalf("the dedup set holds %d points for a 3s window of points 1s apart, want at most 4", n)
+	}
+
+	if n := len(w.cursor.Done); n != 1 {
+		t.Fatalf("the position cursor holds %d points, want 1 (the point at the newest time)", n)
 	}
 }
