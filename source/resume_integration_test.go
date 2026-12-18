@@ -111,7 +111,7 @@ func checkResume(t *testing.T, m string, all map[string]bool) {
 
 	cfg := map[string]string{
 		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + m: "host", "pollingPeriod": "100ms",
 		// keep the payload structured so the test can see the field name
 		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 	}
@@ -190,7 +190,7 @@ func TestSource_StopResumeAcrossMeasurements(t *testing.T) {
 
 		cfg := map[string]string{
 			"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-			"bucket": "conduit_test", "measurements." + ma: "host", "measurements." + mb: "host", "pollingPeriod": "50ms",
+			"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + ma: "host", "measurements." + mb: "host", "pollingPeriod": "50ms",
 			"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 		}
 
@@ -254,7 +254,7 @@ func TestSource_UpgradeFromV1Position(t *testing.T) {
 
 	cfg := map[string]string{
 		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + m: "host", "pollingPeriod": "100ms",
 		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 	}
 

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,15 +51,36 @@ var (
 	ErrResultsOutOfOrder = errors.New("influxdb.source.results_out_of_order")
 )
 
-// Cursor is a measurement's read position: every record with a time before
-// Time has been emitted, and of the records at exactly Time, the ones whose
-// identity (field and series, see recordID) is in Done. The query reads from
-// Time inclusive and skips those, so a resume delivers every record not
-// covered, and nothing covered twice except under at-least-once (the records
-// after the last acknowledged one are emitted again).
+// Cursor is a measurement's read position. Time is the newest point time
+// emitted. Done holds the identity of every point emitted with a time within
+// the lookback window, [Time - lookback, Time], as doneKey(time, recordID):
+// the source re-reads that window on every poll and skips those points, so a
+// point written late into the window is read once, a point already emitted
+// is not read again, and a resume delivers every point not covered (the
+// records after the last acknowledged one are emitted again, under
+// at-least-once). Entries older than the window are pruned, so Done is
+// bounded by the points in one window.
 type Cursor struct {
 	Time time.Time `json:"time"`
 	Done []string  `json:"done,omitempty"`
+}
+
+// doneKey is a point's identity in Done: its time in Unix nanoseconds and its
+// recordID, so the same field and series at another time is another point.
+func doneKey(ts time.Time, id string) string {
+	return fmt.Sprintf("%d/%s", ts.UnixNano(), id)
+}
+
+// doneKeyTime is the time part of a doneKey.
+func doneKeyTime(k string) (int64, bool) {
+	i := strings.IndexByte(k, '/')
+	if i < 0 {
+		return 0, false
+	}
+
+	n, err := strconv.ParseInt(k[:i], 10, 64)
+
+	return n, err == nil
 }
 
 // Position is the source position: one cursor per measurement. It also

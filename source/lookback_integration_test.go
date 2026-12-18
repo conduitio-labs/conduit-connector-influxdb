@@ -1,0 +1,200 @@
+// Copyright © 2025 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package source_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	influxdb "github.com/conduitio-labs/conduit-connector-influxdb"
+	"github.com/conduitio-labs/conduit-connector-influxdb/source"
+	"github.com/conduitio/conduit-commons/opencdc"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	influxdb2 "github.com/influxdata/influxdb-client-go/v2"
+	"github.com/influxdata/influxdb-client-go/v2/api/write"
+)
+
+func writeAt(t *testing.T, m string, value float64, ts time.Time) {
+	t.Helper()
+
+	client := influxdb2.NewClient("http://localhost:8086", "my-super-secret-auth-token")
+	defer client.Close()
+
+	p := write.NewPoint(m, map[string]string{"host": "a"}, map[string]any{"field1": value}, ts)
+	if err := client.WriteAPIBlocking("conduit", "conduit_test").WritePoint(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func lookbackCfg(m, lookback string) map[string]string {
+	return map[string]string{
+		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "lookback": lookback,
+		"measurements." + m: "host", "pollingPeriod": "100ms",
+		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
+	}
+}
+
+func times(recs []opencdc.Record) []string {
+	out := make([]string, len(recs))
+	for i, r := range recs {
+		out[i] = r.Metadata["timestamp"]
+	}
+
+	return out
+}
+
+// TestSource_LateWriteInWindowDeliveredOnce: a point written late, with a
+// timestamp inside the lookback window behind the newest point read, is read
+// on a later poll, exactly once, and nothing already read is read again.
+func TestSource_LateWriteInWindowDeliveredOnce(t *testing.T) {
+	m := fmt.Sprintf("late_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 3; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	con := openSource(ctx, t, lookbackCfg(m, "1m"))
+	if got := readFor(ctx, t, con, time.Second); len(got) != 3 {
+		t.Fatalf("first read: %v, want 3 points", times(got))
+	}
+
+	late := base.Add(1500 * time.Millisecond)
+	writeAt(t, m, 99, late)
+
+	got := readFor(ctx, t, con, 2*time.Second) // about 20 polls
+	if len(got) != 1 || got[0].Metadata["timestamp"] != late.Format(time.RFC3339Nano) {
+		t.Fatalf("after a late write at %s: read %v, want exactly that point once", late.Format(time.RFC3339Nano), times(got))
+	}
+}
+
+// TestSource_RestartMidWindowLateWrite: stop after the last record, write a
+// point late into the window, resume from the last record's position: the
+// late point is read once, and nothing acknowledged is read again.
+func TestSource_RestartMidWindowLateWrite(t *testing.T) {
+	m := fmt.Sprintf("latert_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 3; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	cfg := lookbackCfg(m, "1m")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	first := readFor(ctx1, t, openSource(ctx1, t, cfg), time.Second)
+	cancel1()
+
+	if len(first) != 3 {
+		t.Fatalf("first run: %v, want 3 points", times(first))
+	}
+
+	late := base.Add(500 * time.Millisecond)
+	writeAt(t, m, 99, late)
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	got := readFor(ctx2, t, openSourceAt(ctx2, t, cfg, first[2].Position), 2*time.Second)
+	if len(got) != 1 || got[0].Metadata["timestamp"] != late.Format(time.RFC3339Nano) {
+		t.Fatalf("after a restart and a late write: read %v, want only the late point, once", times(got))
+	}
+}
+
+// TestSource_WriteOlderThanWindowNotDelivered: a point written later than
+// the lookback window behind the newest point read is outside the declared
+// guarantee (ordering.guarantee: within-lookback) and is not read.
+func TestSource_WriteOlderThanWindowNotDelivered(t *testing.T) {
+	m := fmt.Sprintf("toolate_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 6; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	con := openSource(ctx, t, lookbackCfg(m, "2s"))
+	if got := readFor(ctx, t, con, time.Second); len(got) != 6 {
+		t.Fatalf("first read: %v, want 6 points", times(got))
+	}
+
+	writeAt(t, m, 99, base.Add(time.Second)) // 4s behind the newest point, outside the 2s window
+
+	if got := readFor(ctx, t, con, 2*time.Second); len(got) != 0 {
+		t.Fatalf("a write outside the window was read: %v", times(got))
+	}
+}
+
+// TestSource_DoneSetBoundedByWindow: after a burst of 40 points a second
+// apart, the position keeps only the points within the 3s window, not every
+// point read.
+func TestSource_DoneSetBoundedByWindow(t *testing.T) {
+	m := fmt.Sprintf("burst_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 40; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	got := readFor(ctx, t, openSource(ctx, t, lookbackCfg(m, "3s")), 2*time.Second)
+	if len(got) != 40 {
+		t.Fatalf("read %d points, want 40", len(got))
+	}
+
+	var pos struct {
+		Cursors map[string]struct {
+			Done []string `json:"done"`
+		} `json:"cursors"`
+	}
+
+	if err := json.Unmarshal(got[len(got)-1].Position, &pos); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := len(pos.Cursors[m].Done); n == 0 || n > 4 {
+		t.Fatalf("the position holds %d points for a 3s window of points 1s apart, want at most 4", n)
+	}
+}
+
+// Without ordering.guarantee the source refuses to start, naming the code.
+func TestSource_OrderingUndeclaredRefused(t *testing.T) {
+	cfg := lookbackCfg("m", "1m")
+	delete(cfg, "ordering.guarantee")
+
+	con := source.NewSource()
+	defer func() { _ = con.Teardown(context.Background()) }()
+
+	ctx := context.Background()
+	if err := sdk.Util.ParseConfig(ctx, cfg, con.Config(), influxdb.Connector.NewSpecification().SourceParams); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := con.Open(ctx, nil); !errors.Is(err, source.ErrOrderingUndeclared) {
+		t.Fatalf("Open without ordering.guarantee: %v, want %v", err, source.ErrOrderingUndeclared)
+	}
+}

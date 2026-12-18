@@ -33,6 +33,7 @@ type Worker struct {
 	measurement   string
 	cursor        Cursor
 	done          map[string]struct{}
+	lookback      time.Duration
 	keyField      string
 	pollingPeriod time.Duration
 	wg            *sync.WaitGroup
@@ -52,6 +53,7 @@ func NewWorker(
 	cursor Cursor,
 	keyField string,
 	pollingPeriod time.Duration,
+	lookback time.Duration,
 	wg *sync.WaitGroup,
 	ch chan opencdc.Record,
 	errCh chan<- error,
@@ -65,6 +67,7 @@ func NewWorker(
 		measurement:   measurement,
 		cursor:        cursor,
 		done:          make(map[string]struct{}, len(cursor.Done)),
+		lookback:      lookback,
 		keyField:      keyField,
 		pollingPeriod: pollingPeriod,
 		wg:            wg,
@@ -122,7 +125,9 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		Organization: w.organization,
 		Bucket:       w.bucket,
 		Measurement:  w.measurement,
-		After:        w.cursor.Time,
+		// The lookback window: points written late into it are read on a
+		// later poll; Done keeps the ones already emitted from repeating.
+		After: w.windowStart(),
 	}
 
 	response, err := w.client.Query(ctx, request)
@@ -134,37 +139,47 @@ func (w *Worker) processRequest(ctx context.Context) error {
 	return w.handleResult(ctx, response)
 }
 
+// windowStart is the start of the lookback window, Time - lookback, or the
+// zero time (read everything) for a measurement that has read nothing.
+func (w *Worker) windowStart() time.Time {
+	if w.cursor.Time.IsZero() {
+		return time.Time{}
+	}
+
+	return w.cursor.Time.Add(-w.lookback)
+}
+
 func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) error {
+	var prev time.Time // the previous record of this poll
+
 	for response.Result.Next() {
 		rec := response.Result.Record()
 		ts := rec.Time()
-		id := recordID(rec)
 
-		switch {
-		case ts.Before(w.cursor.Time):
-			// The query reads from the cursor's time in time order; an older
-			// record means that order does not hold, and the cursor could
-			// skip records. Stop instead.
-			// guard: results-in-time-order tests=TestPosition_OutOfOrderRefused
+		// The query returns one table in time order. A record older than the
+		// previous one means that order does not hold; stop instead of
+		// guessing what was skipped.
+		// guard: results-in-time-order tests=TestPosition_OutOfOrderRefused
+		if ts.Before(prev) || ts.Before(w.windowStart()) {
 			return fmt.Errorf("%w: measurement %q returned %s after %s", ErrResultsOutOfOrder,
-				w.measurement, ts.Format(time.RFC3339Nano), w.cursor.Time.Format(time.RFC3339Nano))
-		case ts.Equal(w.cursor.Time):
-			// Invariant 3: a record at the cursor's time is skipped only when
-			// this exact point (field and series) was already emitted.
-			// guard: cursor-done-set tests=TestSource_ResumeDeliversEveryFieldAndSeries
-			if _, done := w.done[id]; done {
-				continue
-			}
+				w.measurement, ts.Format(time.RFC3339Nano), maxTime(prev, w.windowStart()).Format(time.RFC3339Nano))
+		}
+		prev = ts
+
+		key := doneKey(ts, recordID(rec))
+
+		// Invariant 3: a point in the window is skipped only when this exact
+		// point (time, field and series) was already emitted.
+		// guard: window-done-set tests=TestSource_LateWriteInWindowDeliveredOnce
+		if _, done := w.done[key]; done {
+			continue
 		}
 
 		// The cursor after this record. It is committed only once the
 		// record is sent, so a record that was not sent is never marked done.
-		next := Cursor{Time: ts, Done: []string{id}}
-		if ts.Equal(w.cursor.Time) {
-			next.Done = append(append(next.Done[:0], w.cursor.Done...), id)
-		}
+		next := w.cursorAfter(ts, key)
 
-		key := opencdc.StructuredData{
+		recKey := opencdc.StructuredData{
 			"measurement": rec.Measurement(),
 			w.keyField:    rec.ValueByKey(w.keyField),
 		}
@@ -172,7 +187,7 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 
 		err := w.position.emit(w.measurement, next, func(pos opencdc.Position) error {
 			select {
-			case w.ch <- sdk.Util.Source.NewRecordCreate(pos, metadata, key, payload):
+			case w.ch <- sdk.Util.Source.NewRecordCreate(pos, metadata, recKey, payload):
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -184,11 +199,11 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 			return err
 		}
 
-		if !ts.Equal(w.cursor.Time) {
-			clear(w.done)
-		}
 		w.cursor = next
-		w.done[id] = struct{}{}
+		w.done = make(map[string]struct{}, len(next.Done))
+		for _, k := range next.Done {
+			w.done[k] = struct{}{}
+		}
 	}
 
 	// Result.Err is nil after a complete read. Wrapping it unconditionally
@@ -199,4 +214,31 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 	}
 
 	return nil
+}
+
+// cursorAfter is the cursor once the point (ts, key) is emitted: Time is the
+// newest point time, and Done keeps only points within the lookback window
+// of it, plus this one.
+func (w *Worker) cursorAfter(ts time.Time, key string) Cursor {
+	next := Cursor{Time: maxTime(w.cursor.Time, ts)}
+	start := next.Time.Add(-w.lookback).UnixNano()
+
+	for _, k := range w.cursor.Done {
+		// guard: window-prune tests=TestSource_DoneSetBoundedByWindow
+		if n, ok := doneKeyTime(k); ok && n >= start {
+			next.Done = append(next.Done, k)
+		}
+	}
+
+	next.Done = append(next.Done, key)
+
+	return next
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+
+	return b
 }
