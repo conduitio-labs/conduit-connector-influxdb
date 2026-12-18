@@ -82,6 +82,12 @@ func (w *Worker) start(ctx context.Context) {
 	for {
 		err := w.processRequest(ctx)
 		if err != nil {
+			// A stop cancels the context mid-query; that is not a failure
+			// and must not be reported as one.
+			if ctx.Err() != nil {
+				return
+			}
+
 			if retries == 0 {
 				sdk.Logger(ctx).Err(err).Str("measurement", w.measurement).Msg("retries exhausted, worker shutting down")
 				// The source reports this from Read (ErrPollingStopped), so the
@@ -117,6 +123,7 @@ func (w *Worker) processRequest(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("error client query: %w", err)
 	}
+	defer func() { _ = response.Result.Close() }()
 
 	return w.handleResult(ctx, response)
 }
