@@ -44,15 +44,19 @@ func NewClient(url, token string) (*V2Client, error) {
 
 func (c *V2Client) Query(ctx context.Context, request *influxdbapi.QueryRequest) (*influxdbapi.QueryResponse, error) {
 	queryAPI := c.client.QueryAPI(request.Organization)
-	query := fmt.Sprintf(`from(bucket: "%s")
+	// From the cursor's time, inclusive, as one table in time order across
+	// every field and series. The source's cursor (time plus the points
+	// already emitted at that time) depends on this order: grouping by
+	// _field read one field at a time, so the stored time could be ahead of
+	// records of other fields that were never read (#26).
+	query := fmt.Sprintf(`from(bucket: %s)
 	        |> range(start: %s)
-	        |> filter(fn: (r) => r._measurement == "%s")
-			|> filter(fn: (r) => r._time > time(v: "%s"))
-			|> group(columns: ["_field"])`,
-		request.Bucket,
+	        |> filter(fn: (r) => r._measurement == %s)
+	        |> group()
+	        |> sort(columns: ["_time"])`,
+		fluxString(request.Bucket),
 		request.After.Format(time.RFC3339Nano),
-		request.Measurement,
-		request.After.Format(time.RFC3339Nano))
+		fluxString(request.Measurement))
 
 	results, err := queryAPI.Query(ctx, query)
 	if err != nil {
@@ -67,6 +71,12 @@ func (c *V2Client) WriteAPI(org, bucket string) api.WriteAPIBlocking {
 
 func (c *V2Client) Close() {
 	c.client.Close()
+}
+
+// fluxString renders s as a Flux string literal: backslash, double quote and
+// the interpolation opener ${ are escaped.
+func fluxString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "${", `\${`).Replace(s) + `"`
 }
 
 func ParseRecord(record *query.FluxRecord) (opencdc.Metadata, opencdc.StructuredData) {
