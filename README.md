@@ -10,6 +10,21 @@ Source and destination connector for InfluxDB.<!-- /readmegen:description -->
 A source connector pulls data from InfluxDB and pushes it to
 downstream resources via Conduit.
 
+### Position and resume
+
+The source reads each measurement in time order, across every field and series. Its position holds, per measurement,
+the time of the last record it emitted and which points (field and series) at that time it already emitted. A restart
+resumes from that time, inclusive, and skips only those points: no record is skipped, and the records after the last
+acknowledged one are delivered again (at-least-once).
+
+Positions written by v0.1.0 and v0.1.1 hold only a timestamp. Those versions read one field at a time, so records of
+other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
+such a position with `influxdb.source.position_v1_unverifiable`. Reset the pipeline's position: the source then reads
+each measurement from the beginning, and records already delivered are delivered again.
+
+A record older than the cursor in a query result stops the source with `influxdb.source.results_out_of_order` instead of
+continuing.
+
 ### Configuration
 
 <!-- readmegen:source.parameters.yaml -->

@@ -31,7 +31,8 @@ type Worker struct {
 	organization  string
 	bucket        string
 	measurement   string
-	lastTS        time.Time
+	cursor        Cursor
+	done          map[string]struct{}
 	keyField      string
 	pollingPeriod time.Duration
 	wg            *sync.WaitGroup
@@ -48,7 +49,7 @@ func NewWorker(
 	organization string,
 	bucket string,
 	measurement string,
-	lastTS time.Time,
+	cursor Cursor,
 	keyField string,
 	pollingPeriod time.Duration,
 	wg *sync.WaitGroup,
@@ -62,7 +63,8 @@ func NewWorker(
 		organization:  organization,
 		bucket:        bucket,
 		measurement:   measurement,
-		lastTS:        lastTS,
+		cursor:        cursor,
+		done:          make(map[string]struct{}, len(cursor.Done)),
 		keyField:      keyField,
 		pollingPeriod: pollingPeriod,
 		wg:            wg,
@@ -70,6 +72,10 @@ func NewWorker(
 		errCh:         errCh,
 		position:      position,
 		retries:       retries,
+	}
+
+	for _, id := range cursor.Done {
+		worker.done[id] = struct{}{}
 	}
 
 	go worker.start(ctx)
@@ -116,7 +122,7 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		Organization: w.organization,
 		Bucket:       w.bucket,
 		Measurement:  w.measurement,
-		After:        w.lastTS,
+		After:        w.cursor.Time,
 	}
 
 	response, err := w.client.Query(ctx, request)
@@ -130,27 +136,59 @@ func (w *Worker) processRequest(ctx context.Context) error {
 
 func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) error {
 	for response.Result.Next() {
-		w.position.update(w.measurement, response.Result.Record().Time())
-		sdkPosition, err := w.position.marshal()
-		if err != nil {
-			// Never skip a record: a record without a position cannot be sent.
-			return fmt.Errorf("error marshal position: %w", err)
+		rec := response.Result.Record()
+		ts := rec.Time()
+		id := recordID(rec)
+
+		switch {
+		case ts.Before(w.cursor.Time):
+			// The query reads from the cursor's time in time order; an older
+			// record means that order does not hold, and the cursor could
+			// skip records. Stop instead.
+			// guard: results-in-time-order tests=TestPosition_OutOfOrderRefused
+			return fmt.Errorf("%w: measurement %q returned %s after %s", ErrResultsOutOfOrder,
+				w.measurement, ts.Format(time.RFC3339Nano), w.cursor.Time.Format(time.RFC3339Nano))
+		case ts.Equal(w.cursor.Time):
+			// Invariant 3: a record at the cursor's time is skipped only when
+			// this exact point (field and series) was already emitted.
+			// guard: cursor-done-set tests=TestSource_ResumeDeliversEveryFieldAndSeries
+			if _, done := w.done[id]; done {
+				continue
+			}
+		}
+
+		// The cursor after this record. It is committed only once the
+		// record is sent, so a record that was not sent is never marked done.
+		next := Cursor{Time: ts, Done: []string{id}}
+		if ts.Equal(w.cursor.Time) {
+			next.Done = append(append(next.Done[:0], w.cursor.Done...), id)
 		}
 
 		key := opencdc.StructuredData{
-			"measurement": response.Result.Record().Measurement(),
-			w.keyField:    response.Result.Record().ValueByKey(w.keyField),
+			"measurement": rec.Measurement(),
+			w.keyField:    rec.ValueByKey(w.keyField),
+		}
+		metadata, payload := influxdb.ParseRecord(rec)
+
+		err := w.position.emit(w.measurement, next, func(pos opencdc.Position) error {
+			select {
+			case w.ch <- sdk.Util.Source.NewRecordCreate(pos, metadata, key, payload):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil {
+			// Never skip a record: one that cannot carry its position is
+			// not sent, and the poll fails.
+			return err
 		}
 
-		metadata, payload := influxdb.ParseRecord(response.Result.Record())
-		record := sdk.Util.Source.NewRecordCreate(sdkPosition, metadata, key, payload)
-
-		select {
-		case w.ch <- record:
-		case <-ctx.Done():
-			return ctx.Err()
+		if !ts.Equal(w.cursor.Time) {
+			clear(w.done)
 		}
-		w.lastTS = response.Result.Record().Time()
+		w.cursor = next
+		w.done[id] = struct{}{}
 	}
 
 	// Result.Err is nil after a complete read. Wrapping it unconditionally
