@@ -32,6 +32,14 @@ import (
 // version field) stored one timestamp per measurement; see ParseSDKPosition.
 const positionVersion = 2
 
+// resetRemedy says how to reset a source's position in Conduit. Recreating a
+// pipeline with the same ids keeps its position, so "delete and recreate" is
+// not a reset.
+const resetRemedy = "Reset the source's position. Over the API: stop the pipeline, DELETE the source connector, POST " +
+	"it again with the same settings (GET returns them as ***, so supply the token again), then start the pipeline. " +
+	"In a YAML pipeline file: give the source connector a new id and start Conduit once with " +
+	"--pipelines.allow-position-reset <pipeline-id>."
+
 var (
 	// ErrPositionV1Unverifiable is returned by Open for a position written by
 	// v0.1.0. That version read a measurement one field (and one
@@ -121,8 +129,8 @@ func ParseSDKPosition(position opencdc.Position) (*Position, error) {
 			if !ts.IsZero() {
 				return nil, fmt.Errorf("%w: the position of measurement %q (%s) was written by v0.1.0, which read one field "+
 					"at a time; records of other fields older than it may never have been read, so it cannot be resumed "+
-					"without risking a skip. Start the source with no position (delete and recreate the pipeline): the source then reads the measurement from the "+
-					"beginning (records already delivered are delivered again)",
+					"without risking a skip. "+resetRemedy+" The source then reads the measurement from the beginning "+
+					"(records already delivered are delivered again)",
 					ErrPositionV1Unverifiable, m, ts.Format(time.RFC3339Nano))
 			}
 		}
@@ -131,8 +139,8 @@ func ParseSDKPosition(position opencdc.Position) (*Position, error) {
 	}
 
 	if *probe.Version != positionVersion {
-		return nil, fmt.Errorf("%w: version %d; this connector reads version %d (start the source with no position by deleting and recreating the pipeline, or use the "+
-			"connector version that wrote it)", ErrPositionUnsupported, *probe.Version, positionVersion)
+		return nil, fmt.Errorf("%w: version %d; this connector reads version %d. Use the connector version that wrote it, or: %s",
+			ErrPositionUnsupported, *probe.Version, positionVersion, resetRemedy)
 	}
 
 	pos := NewPosition()

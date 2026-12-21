@@ -40,7 +40,7 @@ type Config struct {
 	// emitted at the newest timestamp, so each record's position grows with
 	// it: about 35 bytes per point. Past the cap the source stops with
 	// influxdb.source.cursor_too_large instead of growing without bound.
-	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000"`
+	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000" validate:"gt=0"`
 	// How far behind the newest point in InfluxDB a point may be written late.
 	// Every poll re-scans from the newest point at the previous poll minus
 	// this, so such a point is still read. A point written later than this

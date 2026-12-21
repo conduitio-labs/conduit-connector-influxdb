@@ -49,11 +49,22 @@ that is outside the guarantee and may never be read: size `lookback` to the late
 (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each poll then re-reads more points,
 the window takes more memory, and a restart re-emits more points.
 
-Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of other fields
-older than that timestamp may never have been read, and resuming from it can skip them. The source refuses such a
-position with `influxdb.source.position_v1_unverifiable`. Start the source with no position (delete and recreate the
-pipeline): the source then reads each measurement from the beginning, and records already delivered are delivered again.
-v0.1.0 cannot read a v0.2.0 position (it panics on it), so going back to v0.1.0 also needs the position reset.
+Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of
+other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
+such a position with `influxdb.source.position_v1_unverifiable`. Reset the source's position. Over the API: stop the pipeline, DELETE the source connector, POST it again with the same settings (GET returns them as `***`, so supply the token again), then start the pipeline. In a YAML pipeline file: give the source connector a new id and start Conduit once with `--pipelines.allow-position-reset <pipeline-id>`. The source then reads each measurement
+from the beginning, and records already delivered are delivered again. Recreating a pipeline with the same ids keeps
+its position, so it is not a reset.
+
+Downgrading to v0.1.0 also needs a position reset: v0.1.0 cannot read this version's position (it panics on the first
+record).
+
+**Sizing `cursor.maxPointsPerTimestamp`.** The position holds every point emitted at the newest timestamp, about 35
+bytes each, and the default cap is 1,000. Estimate the points one measurement writes at one timestamp as series ×
+fields. Telegraf with `precision = "1s"` stamps a whole collection with the same second: its `cpu` measurement from 10
+hosts with 8 cores is 10 × 9 series (8 cores plus `cpu-total`) × 10 fields = 900 points. Raise the cap above your
+estimate (10,000 makes each record's position about 350 KB). If the source stops with
+`influxdb.source.cursor_too_large`, raise `cursor.maxPointsPerTimestamp` and restart the pipeline: it resumes from its
+position and loses nothing.
 
 A record out of time order in a query result stops the source with `influxdb.source.results_out_of_order` instead of
 continuing.
