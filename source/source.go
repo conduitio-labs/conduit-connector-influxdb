@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -27,6 +28,11 @@ import (
 var (
 	ErrSourceClosed = fmt.Errorf("error source not opened for reading")
 	ErrReadingData  = fmt.Errorf("error reading data")
+	// ErrPollingStopped is returned by Read when a measurement's worker gave
+	// up (its query kept failing after the configured retries). The source
+	// cannot produce that measurement's records any more, so it stops the
+	// pipeline instead of waiting forever.
+	ErrPollingStopped = errors.New("influxdb.source.polling_stopped")
 )
 
 type Source struct {
@@ -36,6 +42,7 @@ type Source struct {
 	position *Position
 	client   influxdb.Client
 	ch       chan opencdc.Record
+	errCh    chan error
 	wg       *sync.WaitGroup
 }
 
@@ -63,13 +70,14 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	}
 
 	s.ch = make(chan opencdc.Record, 1)
+	s.errCh = make(chan error, len(s.config.Measurements))
 	s.wg = &sync.WaitGroup{}
 
 	for m, keyField := range s.config.Measurements {
 		s.wg.Add(1)
-		lastTS := s.position.Measurements[m]
+		cursor := s.position.cursor(m)
 		// a new worker for a new measurement
-		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, lastTS, keyField, s.config.PollingPeriod, s.wg, s.ch, s.position, s.config.Retries)
+		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, cursor, keyField, s.config.PollingPeriod, s.wg, s.ch, s.errCh, s.position, s.config.Retries, s.config.MaxPointsPerTimestamp)
 	}
 
 	return nil
@@ -84,6 +92,11 @@ func (s *Source) ReadN(ctx context.Context, n int) ([]opencdc.Record, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	// Invariant 3: a worker that stopped is reported, never waited on
+	// silently.
+	// guard: polling-stopped-surfaced tests=TestSource_FailedPollingSurfacesError
+	case err := <-s.errCh:
+		return nil, err
 	case r, ok := <-s.ch:
 		if !ok {
 			return nil, ErrReadingData

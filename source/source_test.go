@@ -54,3 +54,20 @@ func TestSource_Open(t *testing.T) {
 	err = con.Open(ctx, nil)
 	is.NoErr(err)
 }
+
+// cursor.maxPointsPerTimestamp 0 or below would refuse the second point at
+// any shared timestamp; configuration refuses it.
+func TestSource_CursorCapMustBePositive(t *testing.T) {
+	for _, v := range []string{"0", "-1"} {
+		cfg := map[string]string{
+			"token": "test-token", "url": "http://localhost:8086", "org": "myorg", "bucket": "mybucket",
+			"measurements.measurement1": "field1", "cursor.maxPointsPerTimestamp": v,
+		}
+
+		con := source.NewSource()
+		err := sdk.Util.ParseConfig(context.Background(), cfg, con.Config(), influxdb.Connector.NewSpecification().SourceParams)
+		if err == nil {
+			t.Fatalf("cursor.maxPointsPerTimestamp %s was accepted", v)
+		}
+	}
+}

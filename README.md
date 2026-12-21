@@ -10,6 +10,33 @@ Source and destination connector for InfluxDB.<!-- /readmegen:description -->
 A source connector pulls data from InfluxDB and pushes it to
 downstream resources via Conduit.
 
+### Position and resume
+
+The source reads each measurement in time order, across every field and series. Its position holds, per measurement,
+the time of the last record it emitted and which points (field and series) at that time it already emitted. A restart
+resumes from that time, inclusive, and skips only those points: no record is skipped, and the records after the last
+acknowledged one are delivered again (at-least-once).
+
+Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of
+other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
+such a position with `influxdb.source.position_v1_unverifiable`. Reset the source's position. Over the API: stop the pipeline, DELETE the source connector, POST it again with the same settings (GET returns them as `***`, so supply the token again), then start the pipeline. In a YAML pipeline file: give the source connector a new id and start Conduit once with `--pipelines.allow-position-reset <pipeline-id>`. The source then reads each measurement
+from the beginning, and records already delivered are delivered again. Recreating a pipeline with the same ids keeps
+its position, so it is not a reset.
+
+Downgrading to v0.1.0 also needs a position reset: v0.1.0 cannot read this version's position (it panics on the first
+record).
+
+**Sizing `cursor.maxPointsPerTimestamp`.** The position holds every point emitted at the newest timestamp, about 35
+bytes each, and the default cap is 1,000. Estimate the points one measurement writes at one timestamp as series ×
+fields. Telegraf with `precision = "1s"` stamps a whole collection with the same second: its `cpu` measurement from 10
+hosts with 8 cores is 10 × 9 series (8 cores plus `cpu-total`) × 10 fields = 900 points. Raise the cap above your
+estimate (10,000 makes each record's position about 350 KB). If the source stops with
+`influxdb.source.cursor_too_large`, raise `cursor.maxPointsPerTimestamp` and restart the pipeline: it resumes from its
+position and loses nothing.
+
+A record older than the cursor in a query result stops the source with `influxdb.source.results_out_of_order` instead of
+continuing.
+
 ### Configuration
 
 <!-- readmegen:source.parameters.yaml -->
@@ -44,12 +71,25 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # The most points of one measurement the source accepts at exactly the
+          # same timestamp. The position carries the identity of every point
+          # emitted at the newest timestamp, so each record's position grows
+          # with it: about 35 bytes per point. Past the cap the source stops
+          # with influxdb.source.cursor_too_large instead of growing without
+          # bound.
+          # Type: int
+          # Required: no
+          cursor.maxPointsPerTimestamp: "1000"
           # This period is used by workers to poll for new data at regular
           # intervals.
           # Type: duration
           # Required: no
           pollingPeriod: "5s"
-          # The maximum number of retries of failed operations.
+          # The number of times a measurement's query is retried, one
+          # pollingPeriod apart, after it fails. The count resets after a
+          # successful poll. When the retries are used up, the source stops the
+          # pipeline with influxdb.source.polling_stopped. With the default 0,
+          # the first failed query stops the pipeline.
           # Type: int
           # Required: no
           retries: "0"
