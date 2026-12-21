@@ -104,14 +104,18 @@ func readFor(ctx context.Context, t *testing.T, con interface {
 
 // checkResume reads the measurement once, then for every record k restarts
 // from k's position (as a pipeline does after acknowledging k) and checks
-// that the records after the restart, with records 0..k, cover every point,
-// and that the only repeats are at k's timestamp.
-func checkResume(t *testing.T, m string, all map[string]bool) {
+// that the records after the restart, with records 0..k, cover every point.
+// The only repeats allowed are within the lookback window behind k's
+// timestamp: with lookback 0 that is k's timestamp alone; with a window, the
+// restart re-reads it and re-emits points the position cannot prove emitted
+// (at-least-once).
+func checkResume(t *testing.T, m string, all map[string]bool, lookback time.Duration) {
 	t.Helper()
 
 	cfg := map[string]string{
 		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"lookback": lookback.String(),
 		// keep the payload structured so the test can see the field name
 		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 	}
@@ -134,12 +138,21 @@ func checkResume(t *testing.T, m string, all map[string]bool) {
 			seen[recID(r)] = true
 		}
 
-		boundary := first[k].Metadata["timestamp"]
+		boundary, err := time.Parse(time.RFC3339Nano, first[k].Metadata["timestamp"])
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		for _, r := range after {
 			id := recID(r)
-			if seen[id] && r.Metadata["timestamp"] != boundary {
-				t.Errorf("restart after record %d: %s delivered again, outside the resume boundary %s", k, id, boundary)
+			ts, err := time.Parse(time.RFC3339Nano, r.Metadata["timestamp"])
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if seen[id] && (ts.After(boundary) || ts.Before(boundary.Add(-lookback))) {
+				t.Errorf("restart after record %d: %s delivered again, outside the window [%s - %s, %s]",
+					k, id, boundary.Format(time.RFC3339Nano), lookback, boundary.Format(time.RFC3339Nano))
 			}
 
 			seen[id] = true
@@ -164,14 +177,18 @@ func checkResume(t *testing.T, m string, all map[string]bool) {
 // field were never delivered after a restart.
 func TestSource_ResumeAfterFirstField(t *testing.T) {
 	m := fmt.Sprintf("resume26_%d", time.Now().UnixNano())
-	checkResume(t, m, writeGrid(t, m, []string{"a"}, []string{"field1", "field2"}, 3))
+	all := writeGrid(t, m, []string{"a"}, []string{"field1", "field2"}, 3)
+	checkResume(t, m, all, 0)
+	checkResume(t, m, all, 5*time.Minute)
 }
 
 // TestSource_ResumeDeliversEveryFieldAndSeries restarts after every record of
 // two series x two fields x three timestamps.
 func TestSource_ResumeDeliversEveryFieldAndSeries(t *testing.T) {
 	m := fmt.Sprintf("resumegrid_%d", time.Now().UnixNano())
-	checkResume(t, m, writeGrid(t, m, []string{"a", "b"}, []string{"field1", "field2"}, 3))
+	all := writeGrid(t, m, []string{"a", "b"}, []string{"field1", "field2"}, 3)
+	checkResume(t, m, all, 0)
+	checkResume(t, m, all, 5*time.Minute)
 }
 
 // TestSource_StopResumeAcrossMeasurements is the reviewer's repro for the
@@ -190,7 +207,11 @@ func TestSource_StopResumeAcrossMeasurements(t *testing.T) {
 
 		cfg := map[string]string{
 			"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-			"bucket": "conduit_test", "measurements." + ma: "host", "measurements." + mb: "host", "pollingPeriod": "50ms",
+			"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + ma: "host", "measurements." + mb: "host", "pollingPeriod": "50ms",
+			// Lookback 0: this test is about the shared position. With a window,
+			// a restart re-emits the window first, and rounds of 3 to 6 records
+			// would not get past it.
+			"lookback":                           "0s",
 			"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 		}
 
@@ -254,7 +275,7 @@ func TestSource_UpgradeFromV1Position(t *testing.T) {
 
 	cfg := map[string]string{
 		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements." + m: "host", "pollingPeriod": "100ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + m: "host", "pollingPeriod": "100ms",
 		"sdk.schema.extract.payload.enabled": "false", "sdk.schema.extract.key.enabled": "false",
 	}
 

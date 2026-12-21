@@ -56,6 +56,15 @@ var (
 	// every point emitted at the newest timestamp; past the cap it would grow
 	// without bound (and every record carries it), so the source stops.
 	ErrCursorTooLarge = errors.New("influxdb.source.cursor_too_large")
+	// ErrLookbackWindowTooLarge is returned when one measurement has more
+	// points in one lookback window than lookback.maxPoints: the in-memory
+	// dedup set would grow past the configured bound.
+	ErrLookbackWindowTooLarge = errors.New("influxdb.source.lookback_window_too_large")
+	// ErrPointInFuture is returned when a measurement has a point stamped
+	// more than clockSkew after this host's time. Its time would move the
+	// re-scan floor past points written later at normal times, so the source
+	// stops instead of reading on.
+	ErrPointInFuture = errors.New("influxdb.source.point_in_future")
 	// ErrResultsOutOfOrder is returned when a query returns a record older
 	// than one already emitted. The cursor relies on the query's time order;
 	// continuing could skip records.
@@ -71,6 +80,17 @@ var (
 type Cursor struct {
 	Time time.Time `json:"time"`
 	Done []string  `json:"done,omitempty"`
+	// Floor is where a restart re-scans from to catch late writes. Every
+	// point with a time from Floor up to the record that carries this
+	// position, that was in InfluxDB when the pass reading it began, has been
+	// emitted; a point written later has a time at or after the floor the
+	// pass computed from the newest point in InfluxDB (see Worker.pass). Floor
+	// only moves forward. Zero means re-scan from the beginning.
+	Floor time.Time `json:"floor,omitzero"`
+}
+
+func (c Cursor) clone() Cursor {
+	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...), Floor: c.Floor}
 }
 
 // Position is the source position: one cursor per measurement. It also
@@ -145,7 +165,7 @@ func (p *Position) cursor(m string) Cursor {
 		return Cursor{}
 	}
 
-	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
+	return c.clone()
 }
 
 // emit sets a measurement's cursor, marshals the whole position and calls
@@ -157,7 +177,8 @@ func (p *Position) emit(m string, c Cursor, send func(opencdc.Position) error) e
 	defer p.mu.Unlock()
 
 	prev, had := p.Cursors[m]
-	p.Cursors[m] = &Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
+	cc := c.clone()
+	p.Cursors[m] = &cc
 
 	b, err := json.Marshal(p)
 	if err == nil {

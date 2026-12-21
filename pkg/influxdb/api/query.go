@@ -24,7 +24,10 @@ type QueryRequest struct {
 	Organization string
 	Bucket       string
 	Measurement  string
-	After        time.Time
+	// After is the inclusive start of the range.
+	After time.Time
+	// Before is the exclusive end of the range; zero means now.
+	Before time.Time
 }
 
 type QueryResponse struct {

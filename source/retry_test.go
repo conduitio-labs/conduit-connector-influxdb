@@ -43,6 +43,10 @@ func (f *fakeClient) Query(context.Context, *api.QueryRequest) (*api.QueryRespon
 	return &api.QueryResponse{Result: influxapi.NewQueryTableResult(io.NopCloser(strings.NewReader("")))}, nil
 }
 
+func (f *fakeClient) Newest(context.Context, string, string, string) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
+
 func (f *fakeClient) WriteAPI(string, string) influxapi.WriteAPIBlocking { return nil }
 func (f *fakeClient) Close()                                             {}
 
@@ -51,7 +55,7 @@ func runWorker(ctx context.Context, f *fakeClient, retries int) chan error {
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 	NewWorker(ctx, f, "o", "b", "m", Cursor{}, "k", time.Millisecond, wg, make(chan opencdc.Record, 1), errCh,
-		NewPosition(), retries, 1000)
+		NewPosition(), retries, 1000, 0, 1000, time.Minute)
 
 	return errCh
 }

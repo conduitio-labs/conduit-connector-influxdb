@@ -41,4 +41,29 @@ type Config struct {
 	// it: about 35 bytes per point. Past the cap the source stops with
 	// influxdb.source.cursor_too_large instead of growing without bound.
 	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000" validate:"gt=0"`
+	// How far behind the newest point in InfluxDB a point may be written late.
+	// Every poll re-scans from the newest point at the previous poll minus
+	// this, so such a point is still read. A point written later than this
+	// behind the newest point may never be read (see ordering.guarantee). A longer lookback covers later writes;
+	// it costs re-read work on every poll and memory for the points of one
+	// window (see lookback.maxPoints), not position size.
+	Lookback time.Duration `json:"lookback" default:"5m"`
+	// The most points of one measurement the source keeps in memory for one
+	// lookback window. Past it the source stops with
+	// influxdb.source.lookback_window_too_large: shorten lookback, or split
+	// the data across more measurements.
+	LookbackMaxPoints int `json:"lookback.maxPoints" default:"200000"`
+	// Declares how points reach InfluxDB relative to the source:
+	// within-lookback means every point is written no later than lookback
+	// behind the newest point of its measurement already in InfluxDB. A point
+	// written later than that may never be read. Required.
+	OrderingGuarantee string `json:"ordering.guarantee" validate:"required,inclusion=within-lookback"`
+	// How far after this host's time a point's timestamp may be. A point
+	// stamped later stops the source with influxdb.source.point_in_future: its
+	// time would hide points written later at normal times. A point within it
+	// is read, but counts as no later than now for the re-scan floor.
+	ClockSkew time.Duration `json:"clockSkew" default:"1m"`
 }
+
+// GuaranteeWithinLookback is the only ordering guarantee the source accepts.
+const GuaranteeWithinLookback = "within-lookback"

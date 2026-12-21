@@ -16,6 +16,7 @@ package influxdb
 
 import (
 	"context"
+	"time"
 
 	influxdbapi "github.com/conduitio-labs/conduit-connector-influxdb/pkg/influxdb/api"
 	"github.com/influxdata/influxdb-client-go/v2/api"
@@ -23,6 +24,9 @@ import (
 
 type Client interface {
 	Query(ctx context.Context, request *influxdbapi.QueryRequest) (*influxdbapi.QueryResponse, error)
+	// Newest returns the time of the newest point of a measurement, and
+	// false when it has no points.
+	Newest(ctx context.Context, org, bucket, measurement string) (time.Time, bool, error)
 	WriteAPI(org, bucket string) api.WriteAPIBlocking
 	Close()
 }

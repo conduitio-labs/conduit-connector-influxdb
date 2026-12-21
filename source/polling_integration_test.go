@@ -77,7 +77,7 @@ func TestSource_KeepsPollingAfterFirstPoll(t *testing.T) {
 
 	con := openSource(ctx, t, map[string]string{
 		"token": "my-super-secret-auth-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements." + m: "field1", "pollingPeriod": "200ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements." + m: "field1", "pollingPeriod": "200ms",
 	})
 
 	readOne := func(what string) {
@@ -105,7 +105,7 @@ func TestSource_FailedPollingSurfacesError(t *testing.T) {
 
 	con := openSource(ctx, t, map[string]string{
 		"token": "wrong-token", "url": "http://localhost:8086", "org": "conduit",
-		"bucket": "conduit_test", "measurements.m": "field1", "pollingPeriod": "100ms",
+		"bucket": "conduit_test", "ordering.guarantee": "within-lookback", "measurements.m": "field1", "pollingPeriod": "100ms",
 	})
 
 	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)

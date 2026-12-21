@@ -39,6 +39,7 @@ func TestSource_Open(t *testing.T) {
 		"url":                       "http://localhost:8086",
 		"org":                       "myorg",
 		"bucket":                    "mybucket",
+		"ordering.guarantee":        "within-lookback",
 		"measurements.measurement1": "field1",
 	}
 
