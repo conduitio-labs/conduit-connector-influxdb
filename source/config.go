@@ -40,5 +40,5 @@ type Config struct {
 	// emitted at the newest timestamp, so each record's position grows with
 	// it: about 35 bytes per point. Past the cap the source stops with
 	// influxdb.source.cursor_too_large instead of growing without bound.
-	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000"`
+	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000" validate:"gt=0"`
 }

@@ -53,7 +53,9 @@ specification:
           influxdb.source.cursor_too_large instead of growing without bound.
         type: int
         default: "1000"
-        validations: []
+        validations:
+          - type: greater-than
+            value: "0"
       - name: pollingPeriod
         description: This period is used by workers to poll for new data at regular intervals.
         type: duration
