@@ -35,7 +35,8 @@ var (
 	ErrPollingStopped = errors.New("influxdb.source.polling_stopped")
 	// ErrOrderingUndeclared is returned by Open when ordering.guarantee is
 	// not within-lookback: a point written later than lookback behind the
-	// newest point read is never read, so the operator must declare it.
+	// newest point of its measurement already in InfluxDB may never be read,
+	// so the operator must declare it.
 	ErrOrderingUndeclared = errors.New("influxdb.source.ordering_undeclared")
 	// ErrLookbackInvalid is returned by Open for a negative lookback or a
 	// lookback.maxPoints below 1.

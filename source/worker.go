@@ -182,6 +182,12 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		newest = now
 	}
 
+	// Every pass below ends at this host's now, the time the floor is capped
+	// to. Without the bound InfluxDB cuts the range at its own now(): with
+	// its clock behind this host's, the points between the two were not read
+	// while the floor moved past them, and they were never read (14 of 60 in
+	// the review's repro).
+
 	w.nextFloor = w.cursor.Floor
 	if f := newest.Add(-w.lookback); ok && f.After(w.nextFloor) {
 		w.nextFloor = f
@@ -194,7 +200,8 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		// floor stays put until that re-scan completes.
 		// guard: resume-new-points-first tests=TestPosition_FrequentRestartsMakeProgress|TestSource_FrequentRestartsMakeProgress
 		t0 := w.cursor.Time
-		if err := w.pass(ctx, t0, time.Time{}, false); err != nil {
+		// guard: resume-pass-bounded-by-host-now tests=TestWorker_ClockCasesLoseNothing
+		if err := w.pass(ctx, t0, now, false); err != nil {
 			return err
 		}
 
@@ -204,8 +211,11 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		}
 
 		w.resume = false
-	} else if err := w.pass(ctx, w.cursor.Floor, time.Time{}, true); err != nil {
-		return err
+	} else {
+		// guard: pass-bounded-by-host-now tests=TestWorker_ClockCasesLoseNothing|TestSource_ServerClockBehindLosesNothing
+		if err := w.pass(ctx, w.cursor.Floor, now, true); err != nil {
+			return err
+		}
 	}
 
 	w.cursor.Floor = w.nextFloor
@@ -216,6 +226,13 @@ func (w *Worker) processRequest(ctx context.Context) error {
 // pass reads [from, before) (before zero: up to now) and emits the points not
 // yet emitted. rescan says whether the records it emits may move the floor.
 func (w *Worker) pass(ctx context.Context, from, before time.Time, rescan bool) error {
+	// An empty range (this host's clock stepped back behind the floor or the
+	// position) reads nothing; Flux refuses it with an uncoded error.
+	// guard: empty-range-skipped tests=TestWorker_HostClockStepsBack
+	if !before.IsZero() && !from.Before(before) {
+		return nil
+	}
+
 	response, err := w.client.Query(ctx, &api.QueryRequest{
 		Organization: w.organization,
 		Bucket:       w.bucket,
@@ -280,6 +297,8 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 			group = group[:0]
 		}
 
+		// Defensive: every query ends at this host's now, so only a server
+		// that ignores the range's stop returns such a point.
 		// guard: point-not-in-future tests=TestWorker_FuturePointInResultsRefused
 		if !w.latest.IsZero() && ts.After(w.latest) {
 			return w.futureError(ts)
