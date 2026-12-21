@@ -48,6 +48,10 @@ var (
 	// every point emitted at the newest timestamp; past the cap it would grow
 	// without bound (and every record carries it), so the source stops.
 	ErrCursorTooLarge = errors.New("influxdb.source.cursor_too_large")
+	// ErrLookbackWindowTooLarge is returned when one measurement has more
+	// points in one lookback window than lookback.maxPoints: the in-memory
+	// dedup set would grow past the configured bound.
+	ErrLookbackWindowTooLarge = errors.New("influxdb.source.lookback_window_too_large")
 	// ErrResultsOutOfOrder is returned when a query returns a record older
 	// than one already emitted. The cursor relies on the query's time order;
 	// continuing could skip records.
@@ -63,6 +67,10 @@ var (
 type Cursor struct {
 	Time time.Time `json:"time"`
 	Done []string  `json:"done,omitempty"`
+}
+
+func (c Cursor) clone() Cursor {
+	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
 }
 
 // Position is the source position: one cursor per measurement. It also
@@ -137,7 +145,7 @@ func (p *Position) cursor(m string) Cursor {
 		return Cursor{}
 	}
 
-	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
+	return c.clone()
 }
 
 // emit sets a measurement's cursor, marshals the whole position and calls
@@ -149,7 +157,8 @@ func (p *Position) emit(m string, c Cursor, send func(opencdc.Position) error) e
 	defer p.mu.Unlock()
 
 	prev, had := p.Cursors[m]
-	p.Cursors[m] = &Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
+	cc := c.clone()
+	p.Cursors[m] = &cc
 
 	b, err := json.Marshal(p)
 	if err == nil {

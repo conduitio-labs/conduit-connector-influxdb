@@ -10,20 +10,35 @@ Source and destination connector for InfluxDB.<!-- /readmegen:description -->
 A source connector pulls data from InfluxDB and pushes it to
 downstream resources via Conduit.
 
-### Position and resume
+### Position, resume and late writes
 
-The source reads each measurement in time order, across every field and series. Its position holds, per measurement,
-the time of the last record it emitted and which points (field and series) at that time it already emitted. A restart
-resumes from that time, inclusive, and skips only those points: no record is skipped, and the records after the last
-acknowledged one are delivered again (at-least-once).
+The source reads each measurement in time order, across every field and series; the points of one timestamp are emitted
+in a fixed order. Every poll re-reads a window of `lookback` (default `5m`) behind the newest point it has read, so a
+point written late with an older timestamp inside that window is still read. While the source runs, it remembers the
+points it emitted in that window, in memory only, and does not emit them again. That memory is about 140 bytes per
+point (measured), so a 5m window at 1,000 points a second holds about 42 MB per measurement; `lookback.maxPoints`
+(default 200,000) caps it, and past the cap the source stops with `influxdb.source.lookback_window_too_large`: shorten
+`lookback`, or split the data across more measurements.
 
-Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of
-other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
-such a position with `influxdb.source.position_v1_unverifiable`. Start the source with no position (delete and recreate
-the pipeline): the source then reads
-each measurement from the beginning, and records already delivered are delivered again.
+The position holds, per measurement, the newest point time and the points emitted at exactly that time (at most
+`cursor.maxPointsPerTimestamp`, default 1,000; past it the source stops with `influxdb.source.cursor_too_large`). After a
+restart the source re-reads the window behind that time: points emitted before the restart and inside the window are
+emitted again (at-least-once), and no point that was not emitted is skipped.
 
-A record older than the cursor in a query result stops the source with `influxdb.source.results_out_of_order` instead of
+**You must declare how late points can be written.** Set `ordering.guarantee: within-lookback` to declare that every
+point is written no later than `lookback` behind the newest point of its measurement that the source has read. Without it
+the source refuses to start (`influxdb.source.ordering_undeclared`, or a configuration error). A point written later than
+that, with a timestamp older than the window, is outside the guarantee and is never read: size `lookback` to the latest a
+write can arrive in your system (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each
+poll then re-reads more points, the window takes more memory, and a restart re-emits more points.
+
+Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of other fields
+older than that timestamp may never have been read, and resuming from it can skip them. The source refuses such a
+position with `influxdb.source.position_v1_unverifiable`. Start the source with no position (delete and recreate the
+pipeline): the source then reads each measurement from the beginning, and records already delivered are delivered again.
+v0.1.0 cannot read a v0.2.0 position (it panics on it), so going back to v0.1.0 also needs the position reset.
+
+A record out of time order in a query result stops the source with `influxdb.source.results_out_of_order` instead of
 continuing.
 
 ### Configuration
@@ -48,6 +63,13 @@ pipelines:
           # Type: string
           # Required: yes
           measurements.*: ""
+          # Declares how points reach InfluxDB relative to the source:
+          # within-lookback means every point is written no later than lookback
+          # behind the newest point of its measurement the source has read. A
+          # point written later than that is never read. Required.
+          # Type: string
+          # Required: yes
+          ordering.guarantee: ""
           # Org is an organization name or ID.
           # Type: string
           # Required: yes
@@ -69,6 +91,22 @@ pipelines:
           # Type: int
           # Required: no
           cursor.maxPointsPerTimestamp: "1000"
+          # How far back from the newest point it has read the source re-reads
+          # on every poll, to catch points written late with an older timestamp.
+          # A point written later than this behind the newest point read is
+          # never read (see ordering.guarantee). A longer lookback covers later
+          # writes; it costs re-read work on every poll and memory for the
+          # points of one window (see lookback.maxPoints), not position size.
+          # Type: duration
+          # Required: no
+          lookback: "5m"
+          # The most points of one measurement the source keeps in memory for
+          # one lookback window. Past it the source stops with
+          # influxdb.source.lookback_window_too_large: shorten lookback, or
+          # split the data across more measurements.
+          # Type: int
+          # Required: no
+          lookback.maxPoints: "200000"
           # This period is used by workers to poll for new data at regular
           # intervals.
           # Type: duration

@@ -39,6 +39,7 @@ func TestSource_Read_success(t *testing.T) {
 		"url":                       "http://localhost:8086",
 		"org":                       "conduit",
 		"bucket":                    "conduit_test",
+		"ordering.guarantee":        "within-lookback",
 		"measurements.measurement1": "field1",
 	}
 

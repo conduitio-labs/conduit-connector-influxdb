@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -43,6 +44,13 @@ type Worker struct {
 	retries       int
 	// maxPerTimestamp caps cursor.Done (see ErrCursorTooLarge).
 	maxPerTimestamp int
+	// lookback is the re-read window behind cursor.Time.
+	lookback time.Duration
+	// seen is the in-memory dedup set of the window, capped at maxSeen.
+	seen    *seenSet
+	maxSeen int
+	// passBase is the start of the window of the current poll.
+	passBase time.Time
 }
 
 // NewWorker create a new worker goroutine and starts polling elasticsearch for new records.
@@ -61,6 +69,8 @@ func NewWorker(
 	position *Position,
 	retries int,
 	maxPerTimestamp int,
+	lookback time.Duration,
+	maxSeen int,
 ) {
 	worker := &Worker{
 		client:          client,
@@ -77,6 +87,9 @@ func NewWorker(
 		position:        position,
 		retries:         retries,
 		maxPerTimestamp: maxPerTimestamp,
+		lookback:        lookback,
+		seen:            newSeenSet(),
+		maxSeen:         maxSeen,
 	}
 
 	for _, id := range cursor.Done {
@@ -100,7 +113,8 @@ func (w *Worker) start(ctx context.Context) {
 			}
 
 			// Errors that a retry cannot change stop the source at once.
-			if retries == 0 || errors.Is(err, ErrCursorTooLarge) || errors.Is(err, ErrResultsOutOfOrder) {
+			if retries == 0 || errors.Is(err, ErrCursorTooLarge) || errors.Is(err, ErrResultsOutOfOrder) ||
+				errors.Is(err, ErrLookbackWindowTooLarge) {
 				sdk.Logger(ctx).Err(err).Str("measurement", w.measurement).Msg("retries exhausted, worker shutting down")
 				// The source reports this from Read (ErrPollingStopped), so the
 				// pipeline stops instead of waiting forever for records.
@@ -128,7 +142,7 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		Organization: w.organization,
 		Bucket:       w.bucket,
 		Measurement:  w.measurement,
-		After:        w.cursor.Time,
+		After:        w.windowStart(),
 	}
 
 	response, err := w.client.Query(ctx, request)
@@ -137,71 +151,80 @@ func (w *Worker) processRequest(ctx context.Context) error {
 	}
 	defer func() { _ = response.Result.Close() }()
 
-	return w.handleResult(ctx, response)
+	if err := w.handleResult(ctx, response); err != nil {
+		return err
+	}
+
+	return nil
 }
 
+// windowStart is the start of the lookback window behind cursor.Time, or the
+// zero time (read everything) for a measurement that has read nothing.
+func (w *Worker) windowStart() time.Time {
+	if w.cursor.Time.IsZero() {
+		return time.Time{}
+	}
+
+	return w.cursor.Time.Add(-w.lookback)
+}
+
+// point is one record of a poll, taken out of the result.
+type point struct {
+	ts       time.Time
+	id       string
+	key      opencdc.StructuredData
+	metadata opencdc.Metadata
+	payload  opencdc.StructuredData
+}
+
+// handleResult emits the poll's points in the total order (time, recordID):
+// the query returns them in time order, and the points of one timestamp are
+// sorted by ID here, so the replay progress (Replay) names a prefix of that
+// order.
 func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) error {
+	// Points that left the window cannot be read again; drop them from the
+	// dedup set once per poll, oldest first.
+	w.passBase = w.windowStart()
+	w.seen.pruneBefore(w.passBase.UnixNano())
+
+	var (
+		group []point
+		prev  time.Time // the previous record of this poll
+	)
+
 	for response.Result.Next() {
 		rec := response.Result.Record()
 		ts := rec.Time()
-		id := recordID(rec)
 
-		switch {
-		case ts.Before(w.cursor.Time):
-			// The query reads from the cursor's time in time order; an older
-			// record means that order does not hold, and the cursor could
-			// skip records. Stop instead.
-			// guard: results-in-time-order tests=TestPosition_OutOfOrderRefused
-			return fmt.Errorf("%w: measurement %q returned %s after %s", ErrResultsOutOfOrder,
-				w.measurement, ts.Format(time.RFC3339Nano), w.cursor.Time.Format(time.RFC3339Nano))
-		case ts.Equal(w.cursor.Time):
-			// Invariant 3: a record at the cursor's time is skipped only when
-			// this exact point (field and series) was already emitted.
-			// guard: cursor-done-set tests=TestSource_ResumeDeliversEveryFieldAndSeries
-			if _, done := w.done[id]; done {
-				continue
-			}
+		// The query returns one table in time order, from the window start.
+		// A record older than the previous one, or than the window, means
+		// that order does not hold; stop instead of guessing what was skipped.
+		// guard: results-in-time-order tests=TestPosition_OutOfOrderRefused|TestPosition_OutOfOrderWithinPoll
+		if ts.Before(prev) || ts.Before(w.passBase) {
+			return fmt.Errorf("%w: measurement %q returned a point out of time order", ErrResultsOutOfOrder, w.measurement)
 		}
 
-		// The cursor after this record. It is committed only once the
-		// record is sent, so a record that was not sent is never marked done.
-		next := Cursor{Time: ts, Done: []string{id}}
-		if ts.Equal(w.cursor.Time) {
-			// guard: cursor-cap tests=TestPosition_CursorCap
-			if len(w.cursor.Done) >= w.maxPerTimestamp {
-				return fmt.Errorf("%w: measurement %q has more than %d points at one timestamp; raise "+
-					"cursor.maxPointsPerTimestamp (each record's position grows by about 35 bytes per point) or write "+
-					"distinct timestamps", ErrCursorTooLarge, w.measurement, w.maxPerTimestamp)
+		prev = ts
+
+		if len(group) > 0 && !ts.Equal(group[0].ts) {
+			if err := w.emitGroup(ctx, group); err != nil {
+				return err
 			}
 
-			next.Done = append(append(next.Done[:0], w.cursor.Done...), id)
+			group = group[:0]
 		}
 
-		key := opencdc.StructuredData{
-			"measurement": rec.Measurement(),
-			w.keyField:    rec.ValueByKey(w.keyField),
-		}
 		metadata, payload := influxdb.ParseRecord(rec)
-
-		err := w.position.emit(w.measurement, next, func(pos opencdc.Position) error {
-			select {
-			case w.ch <- sdk.Util.Source.NewRecordCreate(pos, metadata, key, payload):
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		group = append(group, point{
+			ts: ts, id: recordID(rec), metadata: metadata, payload: payload,
+			key: opencdc.StructuredData{"measurement": rec.Measurement(), w.keyField: rec.ValueByKey(w.keyField)},
 		})
-		if err != nil {
-			// Never skip a record: one that cannot carry its position is
-			// not sent, and the poll fails.
+	}
+
+	if len(group) > 0 {
+		if err := w.emitGroup(ctx, group); err != nil {
 			return err
 		}
-
-		if !ts.Equal(w.cursor.Time) {
-			clear(w.done)
-		}
-		w.cursor = next
-		w.done[id] = struct{}{}
 	}
 
 	// Result.Err is nil after a complete read. Wrapping it unconditionally
@@ -212,4 +235,115 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 	}
 
 	return nil
+}
+
+// emitGroup emits the points of one timestamp in ID order.
+func (w *Worker) emitGroup(ctx context.Context, group []point) error {
+	sort.Slice(group, func(i, j int) bool { return group[i].id < group[j].id })
+
+	for _, p := range group {
+		if err := w.emitOne(ctx, p); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// emitOne emits p unless it was already emitted: in this run (seen), or
+// before a restart (the restored replay progress, or the position's points
+// at its newest time).
+func (w *Worker) emitOne(ctx context.Context, p point) error {
+	k := doneKey(p.ts, p.id)
+
+	// Invariant 3: a point is skipped only when this exact point (time, field
+	// and series) is proven emitted.
+	// guard: window-done-set tests=TestSource_LateWriteInWindowDeliveredOnce|TestPosition_DoneSetSkipsOnlyEmittedPoints
+	if w.seen.has(k) {
+		return nil
+	}
+
+	if w.doneAtTime(p) {
+		w.seen.add(k, p.ts.UnixNano())
+
+		return nil
+	}
+
+	// guard: lookback-cap tests=TestPosition_LookbackCap
+	if w.seen.len() >= w.maxSeen {
+		return fmt.Errorf("%w: measurement %q has more than %d points in one lookback window (%s); shorten lookback, "+
+			"or split the data across more measurements", ErrLookbackWindowTooLarge, w.measurement, w.maxSeen, w.lookback)
+	}
+
+	next, err := w.cursorAfter(p)
+	if err != nil {
+		return err
+	}
+
+	err = w.position.emit(w.measurement, next, func(pos opencdc.Position) error {
+		select {
+		case w.ch <- sdk.Util.Source.NewRecordCreate(pos, p.metadata, p.key, p.payload):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		// Never skip a record: one that cannot carry its position is not
+		// sent, and the poll fails.
+		return err
+	}
+
+	if p.ts.After(w.cursor.Time) {
+		clear(w.done)
+	}
+
+	if !p.ts.Before(next.Time) {
+		w.done[p.id] = struct{}{}
+	}
+
+	w.cursor = next
+	w.seen.add(k, p.ts.UnixNano())
+
+	return nil
+}
+
+// cursorAfter is the position cursor once p is emitted: the newest time and
+// the points emitted at exactly it (capped). A late point leaves it unchanged.
+func (w *Worker) cursorAfter(p point) (Cursor, error) {
+	next := Cursor{Time: w.cursor.Time, Done: w.cursor.Done}
+
+	switch {
+	case p.ts.After(w.cursor.Time):
+		next = Cursor{Time: p.ts, Done: []string{p.id}}
+	case p.ts.Equal(w.cursor.Time):
+		// guard: cursor-cap tests=TestPosition_CursorCap
+		if len(w.cursor.Done) >= w.maxPerTimestamp {
+			return Cursor{}, fmt.Errorf("%w: measurement %q has more than %d points at one timestamp; raise "+
+				"cursor.maxPointsPerTimestamp (each record's position grows by about 35 bytes per point) or write "+
+				"distinct timestamps", ErrCursorTooLarge, w.measurement, w.maxPerTimestamp)
+		}
+
+		next.Done = append(append([]string(nil), w.cursor.Done...), p.id)
+	}
+
+	return next, nil
+}
+
+// doneAtTime reports whether p is one of the points the position records as
+// emitted at its newest time.
+func (w *Worker) doneAtTime(p point) bool {
+	if !p.ts.Equal(w.cursor.Time) {
+		return false
+	}
+
+	_, ok := w.done[p.id]
+
+	return ok
+}
+
+// doneKey is a point's identity in the in-memory dedup set: its time in Unix
+// nanoseconds and its recordID.
+func doneKey(ts time.Time, id string) string {
+	return fmt.Sprintf("%d/%s", ts.UnixNano(), id)
 }

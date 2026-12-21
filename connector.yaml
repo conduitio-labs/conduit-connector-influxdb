@@ -23,6 +23,19 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: ordering.guarantee
+        description: |-
+          Declares how points reach InfluxDB relative to the source:
+          within-lookback means every point is written no later than lookback
+          behind the newest point of its measurement the source has read. A point
+          written later than that is never read. Required.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
+          - type: inclusion
+            value: within-lookback
       - name: org
         description: Org is an organization name or ID.
         type: string
@@ -53,6 +66,26 @@ specification:
           influxdb.source.cursor_too_large instead of growing without bound.
         type: int
         default: "1000"
+        validations: []
+      - name: lookback
+        description: |-
+          How far back from the newest point it has read the source re-reads on
+          every poll, to catch points written late with an older timestamp. A
+          point written later than this behind the newest point read is never
+          read (see ordering.guarantee). A longer lookback covers later writes;
+          it costs re-read work on every poll and memory for the points of one
+          window (see lookback.maxPoints), not position size.
+        type: duration
+        default: 5m
+        validations: []
+      - name: lookback.maxPoints
+        description: |-
+          The most points of one measurement the source keeps in memory for one
+          lookback window. Past it the source stops with
+          influxdb.source.lookback_window_too_large: shorten lookback, or split
+          the data across more measurements.
+        type: int
+        default: "200000"
         validations: []
       - name: pollingPeriod
         description: This period is used by workers to poll for new data at regular intervals.
