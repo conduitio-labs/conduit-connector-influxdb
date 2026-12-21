@@ -60,6 +60,12 @@ type Worker struct {
 	rescan bool
 	// resume is true until the first poll after a start from a position.
 	resume bool
+	// clockSkew is how far ahead of this clock a point's time may be.
+	clockSkew time.Duration
+	// latest is the poll's now + clockSkew: a later point is refused.
+	latest time.Time
+	// clock is time.Now, replaced in tests.
+	clock func() time.Time
 }
 
 // NewWorker create a new worker goroutine and starts polling elasticsearch for new records.
@@ -80,6 +86,7 @@ func NewWorker(
 	maxPerTimestamp int,
 	lookback time.Duration,
 	maxSeen int,
+	clockSkew time.Duration,
 ) {
 	worker := &Worker{
 		client:          client,
@@ -98,6 +105,8 @@ func NewWorker(
 		maxPerTimestamp: maxPerTimestamp,
 		lookback:        lookback,
 		resume:          !cursor.Time.IsZero(),
+		clockSkew:       clockSkew,
+		clock:           time.Now,
 		seen:            newSeenSet(),
 		maxSeen:         maxSeen,
 	}
@@ -124,7 +133,7 @@ func (w *Worker) start(ctx context.Context) {
 
 			// Errors that a retry cannot change stop the source at once.
 			if retries == 0 || errors.Is(err, ErrCursorTooLarge) || errors.Is(err, ErrResultsOutOfOrder) ||
-				errors.Is(err, ErrLookbackWindowTooLarge) {
+				errors.Is(err, ErrLookbackWindowTooLarge) || errors.Is(err, ErrPointInFuture) {
 				sdk.Logger(ctx).Err(err).Str("measurement", w.measurement).Msg("retries exhausted, worker shutting down")
 				// The source reports this from Read (ErrPollingStopped), so the
 				// pipeline stops instead of waiting forever for records.
@@ -153,8 +162,26 @@ func (w *Worker) processRequest(ctx context.Context) error {
 		return fmt.Errorf("measurement %q: %w", w.measurement, err)
 	}
 
+	now := w.clock()
+	w.latest = now.Add(w.clockSkew)
+
+	// A point stamped beyond now + clockSkew (clock skew, bad or hostile
+	// data) would move the floor past every point written later at normal
+	// times. Stop instead.
+	// guard: newest-not-in-future tests=TestWorker_FuturePointRefused|TestSource_FuturePointRefused
+	if ok && newest.After(w.latest) {
+		return w.futureError(newest)
+	}
+
 	// A point written from now on is at most lookback behind the newest
-	// point in InfluxDB, so at or after newest - lookback.
+	// point in InfluxDB, so at or after newest - lookback. The newest point
+	// counts as no later than now: a point within clockSkew ahead must not
+	// move the floor past now - lookback, which caps one poll's move.
+	// guard: floor-capped-at-now tests=TestWorker_SkewedPointDoesNotHideLaterPoints|TestSource_SkewedPointDoesNotHideLaterPoints
+	if newest.After(now) {
+		newest = now
+	}
+
 	w.nextFloor = w.cursor.Floor
 	if f := newest.Add(-w.lookback); ok && f.After(w.nextFloor) {
 		w.nextFloor = f
@@ -251,6 +278,11 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 			}
 
 			group = group[:0]
+		}
+
+		// guard: point-not-in-future tests=TestWorker_FuturePointInResultsRefused
+		if !w.latest.IsZero() && ts.After(w.latest) {
+			return w.futureError(ts)
 		}
 
 		metadata, payload := influxdb.ParseRecord(rec)
@@ -407,4 +439,11 @@ func (w *Worker) remember(k string, ts time.Time) {
 	if !ts.Before(w.nextFloor) {
 		w.seen.add(k, ts.UnixNano())
 	}
+}
+
+// futureError is ErrPointInFuture for a point at ts.
+func (w *Worker) futureError(ts time.Time) error {
+	return fmt.Errorf("%w: measurement %q has a point at %s, more than clockSkew (%s) after this host's time %s; "+
+		"delete or correct the point, fix the writer's clock, or raise clockSkew", ErrPointInFuture, w.measurement,
+		ts.Format(time.RFC3339Nano), w.clockSkew, w.latest.Add(-w.clockSkew).Format(time.RFC3339Nano))
 }

@@ -57,6 +57,15 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: clockSkew
+        description: |-
+          How far after this host's time a point's timestamp may be. A point
+          stamped later stops the source with influxdb.source.point_in_future: its
+          time would hide points written later at normal times. A point within it
+          is read, but counts as no later than now for the re-scan floor.
+        type: duration
+        default: 1m
+        validations: []
       - name: cursor.maxPointsPerTimestamp
         description: |-
           The most points of one measurement the source accepts at exactly the

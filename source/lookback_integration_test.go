@@ -17,6 +17,7 @@ package source_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -326,4 +327,56 @@ func TestSource_LateWriteBeforeCrashDelivered(t *testing.T) {
 	}
 
 	t.Fatal("the late point written before the crash was not delivered after the restart")
+}
+
+// TestSource_FuturePointRefused: a point stamped an hour ahead stops the
+// source with influxdb.source.point_in_future instead of moving the floor
+// past every point written later.
+func TestSource_FuturePointRefused(t *testing.T) {
+	m := fmt.Sprintf("future_%d", time.Now().UnixNano())
+	writeAt(t, m, 1, time.Now().UTC().Add(-time.Minute))
+	writeAt(t, m, 2, time.Now().UTC().Add(time.Hour))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	con := openSource(ctx, t, lookbackCfg(m, "5m"))
+
+	for {
+		_, err := con.ReadN(ctx, 10)
+		if errors.Is(err, source.ErrPointInFuture) {
+			return
+		}
+
+		if ctx.Err() != nil {
+			t.Fatalf("no %v within 30s (last error %v)", source.ErrPointInFuture, err)
+		}
+	}
+}
+
+// TestSource_SkewedPointDoesNotHideLaterPoints: a point 50s ahead (within
+// the default 1m clockSkew) does not hide a point written afterwards at the
+// current time, even with a 10s lookback.
+func TestSource_SkewedPointDoesNotHideLaterPoints(t *testing.T) {
+	m := fmt.Sprintf("skew_%d", time.Now().UnixNano())
+	now := time.Now().UTC()
+	writeAt(t, m, 1, now.Add(-5*time.Second))
+	writeAt(t, m, 2, now.Add(50*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	con := openSource(ctx, t, lookbackCfg(m, "10s"))
+	first := readFor(ctx, t, con, time.Second)
+
+	later := time.Now().UTC().Add(-time.Second)
+	writeAt(t, m, 3, later)
+
+	for _, ts := range append(times(first), times(readFor(ctx, t, con, 2*time.Second))...) {
+		if ts == later.Format(time.RFC3339Nano) {
+			return
+		}
+	}
+
+	t.Fatalf("the point written after a skewed point (%s) was not delivered: %v", later.Format(time.RFC3339Nano), times(first))
 }

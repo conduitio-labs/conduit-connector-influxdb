@@ -52,6 +52,11 @@ var (
 	// points in one lookback window than lookback.maxPoints: the in-memory
 	// dedup set would grow past the configured bound.
 	ErrLookbackWindowTooLarge = errors.New("influxdb.source.lookback_window_too_large")
+	// ErrPointInFuture is returned when a measurement has a point stamped
+	// more than clockSkew after this host's time. Its time would move the
+	// re-scan floor past points written later at normal times, so the source
+	// stops instead of reading on.
+	ErrPointInFuture = errors.New("influxdb.source.point_in_future")
 	// ErrResultsOutOfOrder is returned when a query returns a record older
 	// than one already emitted. The cursor relies on the query's time order;
 	// continuing could skip records.

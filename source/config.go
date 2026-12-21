@@ -58,6 +58,11 @@ type Config struct {
 	// behind the newest point of its measurement already in InfluxDB. A point
 	// written later than that may never be read. Required.
 	OrderingGuarantee string `json:"ordering.guarantee" validate:"required,inclusion=within-lookback"`
+	// How far after this host's time a point's timestamp may be. A point
+	// stamped later stops the source with influxdb.source.point_in_future: its
+	// time would hide points written later at normal times. A point within it
+	// is read, but counts as no later than now for the re-scan floor.
+	ClockSkew time.Duration `json:"clockSkew" default:"1m"`
 }
 
 // GuaranteeWithinLookback is the only ordering guarantee the source accepts.

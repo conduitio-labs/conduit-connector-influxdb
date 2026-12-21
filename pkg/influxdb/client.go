@@ -71,10 +71,11 @@ func (c *V2Client) Query(ctx context.Context, request *influxdbapi.QueryRequest)
 }
 
 // Newest returns the time of the newest point of a measurement: the last
-// point of each series, then the newest of those.
+// point of each series, then the newest of those. Unlike Query it reads past
+// now, so a point stamped in the future is seen.
 func (c *V2Client) Newest(ctx context.Context, org, bucket, measurement string) (time.Time, bool, error) {
 	query := fmt.Sprintf(`from(bucket: %s)
-	        |> range(start: %s)
+	        |> range(start: %s, stop: 2262-01-01T00:00:00Z)
 	        |> filter(fn: (r) => r._measurement == %s)
 	        |> last()
 	        |> group()

@@ -72,8 +72,9 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 			ErrOrderingUndeclared, GuaranteeWithinLookback, s.config.Lookback)
 	}
 
-	if s.config.Lookback < 0 || s.config.LookbackMaxPoints < 1 {
-		return fmt.Errorf("%w: lookback must be 0 or more and lookback.maxPoints 1 or more", ErrLookbackInvalid)
+	if s.config.Lookback < 0 || s.config.LookbackMaxPoints < 1 || s.config.ClockSkew < 0 {
+		return fmt.Errorf("%w: lookback and clockSkew must be 0 or more, and lookback.maxPoints 1 or more",
+			ErrLookbackInvalid)
 	}
 
 	var err error
@@ -96,7 +97,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		cursor := s.position.cursor(m)
 		// a new worker for a new measurement
 		NewWorker(ctx, s.client, s.config.Org, s.config.Bucket, m, cursor, keyField, s.config.PollingPeriod, s.wg, s.ch, s.errCh, s.position, s.config.Retries, s.config.MaxPointsPerTimestamp,
-			s.config.Lookback, s.config.LookbackMaxPoints)
+			s.config.Lookback, s.config.LookbackMaxPoints, s.config.ClockSkew)
 	}
 
 	return nil

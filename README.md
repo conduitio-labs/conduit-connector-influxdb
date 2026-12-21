@@ -27,6 +27,12 @@ re-scan floor. After a restart the source first reads the points newer than the 
 progress however often it happens, then re-scans from the floor up to the position's time to catch late writes. The
 floor moves forward only as a re-scan completes. No point that was not emitted is skipped.
 
+**Points stamped in the future.** A point more than `clockSkew` (default `1m`) after this host's time stops the
+source with `influxdb.source.point_in_future`, naming the measurement: its time would move the re-scan floor past every
+point written later at normal times. Delete or correct the point, fix the writer's clock, or raise `clockSkew`. A point
+within `clockSkew` is read, and counts as no later than now for the floor, so the floor never moves past
+`now - lookback` in one poll.
+
 **Duplicates after a restart.** The re-scan emits again the points between the floor and the position's time
 (at-least-once). Normally that is one `lookback` window. If restarts keep interrupting the re-scan, the floor stays
 where it was while new points are read, so each restart can emit again every point between the floor and the newest
@@ -89,6 +95,14 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # How far after this host's time a point's timestamp may be. A point
+          # stamped later stops the source with influxdb.source.point_in_future:
+          # its time would hide points written later at normal times. A point
+          # within it is read, but counts as no later than now for the re-scan
+          # floor.
+          # Type: duration
+          # Required: no
+          clockSkew: "1m"
           # The most points of one measurement the source accepts at exactly the
           # same timestamp. The position carries the identity of every point
           # emitted at the newest timestamp, so each record's position grows

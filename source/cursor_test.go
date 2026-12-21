@@ -51,6 +51,7 @@ func newTestWorker(c Cursor) (*Worker, chan opencdc.Record) {
 	w := &Worker{
 		measurement: "m", keyField: "host", cursor: c, done: map[string]struct{}{}, ch: ch,
 		position: NewPosition(), wg: &sync.WaitGroup{}, maxPerTimestamp: 1000, seen: newSeenSet(), maxSeen: 1000,
+		clock: time.Now, clockSkew: time.Minute,
 	}
 
 	for _, id := range c.Done {
@@ -235,6 +236,7 @@ func TestPosition_LookbackCap(t *testing.T) {
 type storeClient struct {
 	fakeClient
 	points []time.Time
+	newest time.Time // when set, what Newest reports
 }
 
 func (c *storeClient) Query(_ context.Context, r *api.QueryRequest) (*api.QueryResponse, error) {
@@ -252,6 +254,10 @@ func (c *storeClient) Query(_ context.Context, r *api.QueryRequest) (*api.QueryR
 }
 
 func (c *storeClient) Newest(context.Context, string, string, string) (time.Time, bool, error) {
+	if !c.newest.IsZero() {
+		return c.newest, true, nil
+	}
+
 	if len(c.points) == 0 {
 		return time.Time{}, false, nil
 	}
@@ -416,4 +422,85 @@ func TestPosition_LateWriteBeforeCrashDelivered(t *testing.T) {
 	}
 
 	t.Fatal("the late point written before the crash was not delivered after the restart")
+}
+
+func drain(ch chan opencdc.Record) []string {
+	var out []string
+
+	for {
+		select {
+		case r := <-ch:
+			out = append(out, r.Metadata["timestamp"])
+		default:
+			return out
+		}
+	}
+}
+
+// A point stamped more than clockSkew after this host's time stops the poll
+// with a code before any record is emitted: its time would move the floor
+// past every point written later.
+func TestWorker_FuturePointRefused(t *testing.T) {
+	store := storeOf(5)
+	store.points = append(store.points, secs(10).Add(2*time.Minute))
+
+	w, ch := newTestWorker(Cursor{})
+	w.client, w.lookback, w.clock = store, 5*time.Second, func() time.Time { return secs(10) }
+
+	err := w.processRequest(context.Background())
+	if !errors.Is(err, ErrPointInFuture) || len(ch) != 0 {
+		t.Fatalf("got %v after %d records, want %v before any", err, len(ch), ErrPointInFuture)
+	}
+
+	if !w.cursor.Floor.IsZero() || !w.cursor.Time.IsZero() {
+		t.Fatalf("the refused poll moved the cursor: %+v", w.cursor)
+	}
+}
+
+// A future point the newest-point query did not report (InfluxDB's clock
+// ahead of this host's) is refused when the read reaches it, not emitted.
+func TestWorker_FuturePointInResultsRefused(t *testing.T) {
+	store := storeOf(3)
+	store.points = append(store.points, secs(10).Add(2*time.Minute))
+	store.newest = secs(2)
+
+	w, ch := newTestWorker(Cursor{})
+	w.client, w.clock = store, func() time.Time { return secs(10) }
+
+	err := w.processRequest(context.Background())
+	if !errors.Is(err, ErrPointInFuture) {
+		t.Fatalf("got %v, want %v", err, ErrPointInFuture)
+	}
+
+	if got := drain(ch); len(got) != 3 {
+		t.Fatalf("emitted %v, want the 3 points before the future one", got)
+	}
+}
+
+// A point within clockSkew ahead is read, and does not hide a point written
+// later at a normal time: the floor counts it as no later than now.
+func TestWorker_SkewedPointDoesNotHideLaterPoints(t *testing.T) {
+	store := &storeClient{points: []time.Time{secs(90), secs(150)}} // 150: 50s ahead, within the 1m skew
+
+	w, ch := newTestWorker(Cursor{})
+	w.client, w.lookback, w.clock = store, 10*time.Second, func() time.Time { return secs(100) }
+
+	if err := w.processRequest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := drain(ch); len(got) != 2 {
+		t.Fatalf("first poll emitted %v, want both points", got)
+	}
+
+	// Written now, 5s before now: within lookback of the newest real point.
+	store.points = []time.Time{secs(90), secs(95), secs(150)}
+
+	if err := w.processRequest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := drain(ch); len(got) != 1 || got[0] != secs(95).Format(time.RFC3339Nano) {
+		t.Fatalf("second poll emitted %v, want the point at 00:01:35", got)
+	}
 }
