@@ -35,4 +35,10 @@ type Config struct {
 	// influxdb.source.polling_stopped. With the default 0, the first failed
 	// query stops the pipeline.
 	Retries int `json:"retries" default:"0"`
+	// The most points of one measurement the source accepts at exactly the
+	// same timestamp. The position carries the identity of every point
+	// emitted at the newest timestamp, so each record's position grows with
+	// it: about 35 bytes per point. Past the cap the source stops with
+	// influxdb.source.cursor_too_large instead of growing without bound.
+	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000"`
 }

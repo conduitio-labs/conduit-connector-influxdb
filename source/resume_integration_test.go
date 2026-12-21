@@ -243,8 +243,8 @@ func TestSource_StopResumeAcrossMeasurements(t *testing.T) {
 	}
 }
 
-// TestSource_UpgradeFromV1Position: a position written by v0.1.x
-// (`{"measurements":{<m>:<time>}}`, the shape of v0.1.1's Position struct)
+// TestSource_UpgradeFromV1Position: a position written by v0.1.0
+// (`{"measurements":{<m>:<time>}}`, the shape of v0.1.0's Position struct)
 // is refused at Open with a code, because it cannot say which fields were
 // read; the documented remedy, starting without a position, reads every
 // point.
@@ -271,7 +271,7 @@ func TestSource_UpgradeFromV1Position(t *testing.T) {
 	}
 
 	if err := con.Open(ctx, v1); !errors.Is(err, source.ErrPositionV1Unverifiable) {
-		t.Fatalf("Open with a v0.1.x position: %v, want %v", err, source.ErrPositionV1Unverifiable)
+		t.Fatalf("Open with a v0.1.0 position: %v, want %v", err, source.ErrPositionV1Unverifiable)
 	}
 
 	got := readFor(ctx, t, openSource(ctx, t, cfg), 2*time.Second)

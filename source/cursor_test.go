@@ -49,7 +49,7 @@ func newTestWorker(c Cursor) (*Worker, chan opencdc.Record) {
 	ch := make(chan opencdc.Record, 16)
 	w := &Worker{
 		measurement: "m", keyField: "host", cursor: c, done: map[string]struct{}{}, ch: ch,
-		position: NewPosition(), wg: &sync.WaitGroup{},
+		position: NewPosition(), wg: &sync.WaitGroup{}, maxPerTimestamp: 1000,
 	}
 
 	for _, id := range c.Done {
@@ -111,7 +111,7 @@ func TestPosition_OutOfOrderRefused(t *testing.T) {
 	}
 }
 
-// A v0.1.x position cannot be resumed without risking a skip, so it is
+// A v0.1.0 position cannot be resumed without risking a skip, so it is
 // refused with a code; an empty one starts from the beginning.
 func TestPosition_V1(t *testing.T) {
 	_, err := ParseSDKPosition(opencdc.Position(`{"measurements":{"m":"2026-06-01T00:00:02Z"}}`))
@@ -153,5 +153,46 @@ func TestPosition_UnsentRecordNotCovered(t *testing.T) {
 
 	if _, ok := got.Cursors["a"]; ok {
 		t.Fatalf("b's record carries a's unsent cursor: %s", carried)
+	}
+}
+
+// More points at one timestamp than cursor.maxPointsPerTimestamp stop the
+// source with a code instead of growing the position (every record carries
+// it) without bound.
+func TestPosition_CursorCap(t *testing.T) {
+	w, ch := newTestWorker(Cursor{})
+	w.maxPerTimestamp = 3
+
+	ts := "2026-06-01T00:00:01Z"
+	err := w.handleResult(context.Background(), response(
+		row(ts, "1", "f1", "a"), row(ts, "2", "f1", "b"), row(ts, "3", "f1", "c"), row(ts, "4", "f1", "d"),
+	))
+	if !errors.Is(err, ErrCursorTooLarge) {
+		t.Fatalf("got %v, want %v", err, ErrCursorTooLarge)
+	}
+
+	if len(ch) != 3 || len(w.cursor.Done) != 3 {
+		t.Fatalf("emitted %d records, cursor holds %d: want 3 and 3 (the fourth is not emitted)", len(ch), len(w.cursor.Done))
+	}
+}
+
+// Different tag sets never share an ID: tag a = "b=c" and tag "a=b" = "c"
+// joined as text are both "a=b=c".
+func TestRecordID_NoCollision(t *testing.T) {
+	body := "#datatype,string,long,dateTime:RFC3339,dateTime:RFC3339,dateTime:RFC3339Nano,double,string,string,string,string\n" +
+		"#group,false,false,true,true,false,false,true,true,true,true\n#default,_result,,,,,,,,,\n" +
+		",result,table,_start,_stop,_time,_value,_field,_measurement,a,a=b\n" +
+		",,0,2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,2026-06-01T00:00:01Z,1,f,m,b=c,\n" +
+		",,0,2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,2026-06-01T00:00:01Z,1,f,m,,c\n"
+
+	res := influxapi.NewQueryTableResult(io.NopCloser(strings.NewReader(body)))
+
+	var ids []string
+	for res.Next() {
+		ids = append(ids, recordID(res.Record()))
+	}
+
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("ids %v: two different tag sets share an ID", ids)
 	}
 }

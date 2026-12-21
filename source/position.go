@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +34,7 @@ const positionVersion = 2
 
 var (
 	// ErrPositionV1Unverifiable is returned by Open for a position written by
-	// v0.1.0 or v0.1.1. Those versions read a measurement one field (and one
+	// v0.1.0. That version read a measurement one field (and one
 	// series) at a time, so the stored timestamp is the time of the last
 	// record emitted, not a point before which every record was emitted:
 	// records of other fields or series older than it may never have been
@@ -44,6 +43,11 @@ var (
 	// ErrPositionUnsupported is returned for a position version this
 	// connector does not know (written by a newer version).
 	ErrPositionUnsupported = errors.New("influxdb.source.position_unsupported")
+	// ErrCursorTooLarge is returned when more points of one measurement than
+	// cursor.maxPointsPerTimestamp share one timestamp. The position carries
+	// every point emitted at the newest timestamp; past the cap it would grow
+	// without bound (and every record carries it), so the source stops.
+	ErrCursorTooLarge = errors.New("influxdb.source.cursor_too_large")
 	// ErrResultsOutOfOrder is returned when a query returns a record older
 	// than one already emitted. The cursor relies on the query's time order;
 	// continuing could skip records.
@@ -95,9 +99,9 @@ func ParseSDKPosition(position opencdc.Position) (*Position, error) {
 		// guard: v1-position-refused tests=TestPosition_V1
 		for m, ts := range probe.Measurements {
 			if !ts.IsZero() {
-				return nil, fmt.Errorf("%w: the position of measurement %q (%s) was written by v0.1.x, which read one field "+
+				return nil, fmt.Errorf("%w: the position of measurement %q (%s) was written by v0.1.0, which read one field "+
 					"at a time; records of other fields older than it may never have been read, so it cannot be resumed "+
-					"without risking a skip. Reset the pipeline's position: the source then reads the measurement from the "+
+					"without risking a skip. Start the source with no position (delete and recreate the pipeline): the source then reads the measurement from the "+
 					"beginning (records already delivered are delivered again)",
 					ErrPositionV1Unverifiable, m, ts.Format(time.RFC3339Nano))
 			}
@@ -107,7 +111,7 @@ func ParseSDKPosition(position opencdc.Position) (*Position, error) {
 	}
 
 	if *probe.Version != positionVersion {
-		return nil, fmt.Errorf("%w: version %d; this connector reads version %d (reset the position, or use the "+
+		return nil, fmt.Errorf("%w: version %d; this connector reads version %d (start the source with no position by deleting and recreating the pipeline, or use the "+
 			"connector version that wrote it)", ErrPositionUnsupported, *probe.Version, positionVersion)
 	}
 
@@ -177,19 +181,26 @@ var systemColumns = map[string]bool{
 // (series key). Two records at the same time with the same ID are the same
 // point. The ID is a hash, so the position stays small whatever the tags.
 func recordID(r *query.FluxRecord) string {
-	parts := make([]string, 0, len(r.Values()))
-
+	// JSON-encoded [key, value] pairs, sorted by key: unlike joined "k=v"
+	// text, two different tag sets cannot encode to the same bytes (tag a =
+	// "b=c" against tag "a=b" = "c"), so two points never share an ID.
+	keys := make([]string, 0, len(r.Values()))
 	for k, v := range r.Values() {
-		if systemColumns[k] || v == nil {
-			continue
+		if !systemColumns[k] && v != nil {
+			keys = append(keys, k)
 		}
-
-		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
 	}
 
-	sort.Strings(parts)
+	sort.Strings(keys)
 
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	pairs := make([][2]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = [2]string{k, fmt.Sprintf("%v", r.Values()[k])}
+	}
+
+	b, _ := json.Marshal(pairs) //nolint:errchkjson // a slice of string pairs always encodes
+
+	h := sha256.Sum256(b)
 
 	return hex.EncodeToString(h[:16])
 }

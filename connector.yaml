@@ -3,7 +3,7 @@ specification:
   name: influxdb
   summary: Conduit Connector for InfluxDB
   description: Source and destination connector for InfluxDB.
-  version: v0.1.1
+  version: v0.2.0
   author: conduit-core
   source:
     parameters:
@@ -44,6 +44,16 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: cursor.maxPointsPerTimestamp
+        description: |-
+          The most points of one measurement the source accepts at exactly the
+          same timestamp. The position carries the identity of every point
+          emitted at the newest timestamp, so each record's position grows with
+          it: about 35 bytes per point. Past the cap the source stops with
+          influxdb.source.cursor_too_large instead of growing without bound.
+        type: int
+        default: "1000"
+        validations: []
       - name: pollingPeriod
         description: This period is used by workers to poll for new data at regular intervals.
         type: duration

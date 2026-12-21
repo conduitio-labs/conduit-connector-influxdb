@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -40,6 +41,8 @@ type Worker struct {
 	errCh         chan<- error
 	position      *Position
 	retries       int
+	// maxPerTimestamp caps cursor.Done (see ErrCursorTooLarge).
+	maxPerTimestamp int
 }
 
 // NewWorker create a new worker goroutine and starts polling elasticsearch for new records.
@@ -57,21 +60,23 @@ func NewWorker(
 	errCh chan<- error,
 	position *Position,
 	retries int,
+	maxPerTimestamp int,
 ) {
 	worker := &Worker{
-		client:        client,
-		organization:  organization,
-		bucket:        bucket,
-		measurement:   measurement,
-		cursor:        cursor,
-		done:          make(map[string]struct{}, len(cursor.Done)),
-		keyField:      keyField,
-		pollingPeriod: pollingPeriod,
-		wg:            wg,
-		ch:            ch,
-		errCh:         errCh,
-		position:      position,
-		retries:       retries,
+		client:          client,
+		organization:    organization,
+		bucket:          bucket,
+		measurement:     measurement,
+		cursor:          cursor,
+		done:            make(map[string]struct{}, len(cursor.Done)),
+		keyField:        keyField,
+		pollingPeriod:   pollingPeriod,
+		wg:              wg,
+		ch:              ch,
+		errCh:           errCh,
+		position:        position,
+		retries:         retries,
+		maxPerTimestamp: maxPerTimestamp,
 	}
 
 	for _, id := range cursor.Done {
@@ -94,7 +99,8 @@ func (w *Worker) start(ctx context.Context) {
 				return
 			}
 
-			if retries == 0 {
+			// Errors that a retry cannot change stop the source at once.
+			if retries == 0 || errors.Is(err, ErrCursorTooLarge) || errors.Is(err, ErrResultsOutOfOrder) {
 				sdk.Logger(ctx).Err(err).Str("measurement", w.measurement).Msg("retries exhausted, worker shutting down")
 				// The source reports this from Read (ErrPollingStopped), so the
 				// pipeline stops instead of waiting forever for records.
@@ -161,6 +167,13 @@ func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) 
 		// record is sent, so a record that was not sent is never marked done.
 		next := Cursor{Time: ts, Done: []string{id}}
 		if ts.Equal(w.cursor.Time) {
+			// guard: cursor-cap tests=TestPosition_CursorCap
+			if len(w.cursor.Done) >= w.maxPerTimestamp {
+				return fmt.Errorf("%w: measurement %q has more than %d points at one timestamp; raise "+
+					"cursor.maxPointsPerTimestamp (each record's position grows by about 35 bytes per point) or write "+
+					"distinct timestamps", ErrCursorTooLarge, w.measurement, w.maxPerTimestamp)
+			}
+
 			next.Done = append(append(next.Done[:0], w.cursor.Done...), id)
 		}
 

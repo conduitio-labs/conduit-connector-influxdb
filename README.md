@@ -17,9 +17,10 @@ the time of the last record it emitted and which points (field and series) at th
 resumes from that time, inclusive, and skips only those points: no record is skipped, and the records after the last
 acknowledged one are delivered again (at-least-once).
 
-Positions written by v0.1.0 and v0.1.1 hold only a timestamp. Those versions read one field at a time, so records of
+Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of
 other fields older than that timestamp may never have been read, and resuming from it can skip them. The source refuses
-such a position with `influxdb.source.position_v1_unverifiable`. Reset the pipeline's position: the source then reads
+such a position with `influxdb.source.position_v1_unverifiable`. Start the source with no position (delete and recreate
+the pipeline): the source then reads
 each measurement from the beginning, and records already delivered are delivered again.
 
 A record older than the cursor in a query result stops the source with `influxdb.source.results_out_of_order` instead of
@@ -59,6 +60,15 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # The most points of one measurement the source accepts at exactly the
+          # same timestamp. The position carries the identity of every point
+          # emitted at the newest timestamp, so each record's position grows
+          # with it: about 35 bytes per point. Past the cap the source stops
+          # with influxdb.source.cursor_too_large instead of growing without
+          # bound.
+          # Type: int
+          # Required: no
+          cursor.maxPointsPerTimestamp: "1000"
           # This period is used by workers to poll for new data at regular
           # intervals.
           # Type: duration

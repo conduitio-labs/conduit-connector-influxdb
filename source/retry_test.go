@@ -51,7 +51,7 @@ func runWorker(ctx context.Context, f *fakeClient, retries int) chan error {
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 	NewWorker(ctx, f, "o", "b", "m", Cursor{}, "k", time.Millisecond, wg, make(chan opencdc.Record, 1), errCh,
-		NewPosition(), retries)
+		NewPosition(), retries, 1000)
 
 	return errCh
 }
