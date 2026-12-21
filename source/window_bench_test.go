@@ -65,7 +65,7 @@ func BenchmarkEmit_FullWindow(b *testing.B) {
 		}
 
 		if i%1000 == 0 { // a poll boundary: prune once
-			w.seen.pruneBefore(w.windowStart().UnixNano())
+			w.seen.pruneBefore(w.cursor.Time.Add(-w.lookback).UnixNano())
 		}
 	}
 

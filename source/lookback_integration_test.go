@@ -226,3 +226,104 @@ func TestSource_OrderingGuaranteeRequiredInConfig(t *testing.T) {
 		}
 	}
 }
+
+// readN reads exactly n records, or fewer if none come for quiet.
+func readN(ctx context.Context, t *testing.T, con interface {
+	ReadN(context.Context, int) ([]opencdc.Record, error)
+}, n int, quiet time.Duration,
+) []opencdc.Record {
+	t.Helper()
+
+	var out []opencdc.Record
+
+	for len(out) < n {
+		rctx, cancel := context.WithTimeout(ctx, quiet)
+		recs, err := con.ReadN(rctx, n-len(out))
+		cancel()
+
+		if err != nil {
+			return out
+		}
+
+		out = append(out, recs...)
+	}
+
+	return out
+}
+
+// TestSource_FrequentRestartsMakeProgress is the livelock repro: 40 points
+// inside a 5m window, and a restart after every 2 records. Each restart must
+// read the points newer than its position first, so all 40 arrive.
+func TestSource_FrequentRestartsMakeProgress(t *testing.T) {
+	m := fmt.Sprintf("restarts_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 40; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	cfg := lookbackCfg(m, "5m")
+	got := map[string]bool{}
+
+	var pos opencdc.Position
+
+	for restart := 0; restart < 40 && len(got) < 40; restart++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		con := openSourceAt(ctx, t, cfg, pos)
+		recs := readN(ctx, t, con, 2, 2*time.Second)
+		cancel()
+		_ = con.Teardown(context.Background())
+
+		if len(recs) == 0 {
+			break
+		}
+
+		for _, ts := range times(recs) {
+			got[ts] = true
+		}
+
+		pos = recs[len(recs)-1].Position
+	}
+
+	if len(got) != 40 {
+		t.Fatalf("reached %d of 40 points with a restart every 2 records", len(got))
+	}
+}
+
+// TestSource_LateWriteBeforeCrashDelivered: read through T, write a point at
+// T-2m (inside the 5m window), stop without another poll, restart from T's
+// position: the late point is delivered.
+func TestSource_LateWriteBeforeCrashDelivered(t *testing.T) {
+	m := fmt.Sprintf("latecrash_%d", time.Now().UnixNano())
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	for i := 0; i < 5; i++ {
+		writeAt(t, m, float64(i), base.Add(time.Duration(i)*time.Second))
+	}
+
+	cfg := lookbackCfg(m, "5m")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	con1 := openSource(ctx1, t, cfg)
+	first := readN(ctx1, t, con1, 5, 5*time.Second)
+	cancel1()
+	_ = con1.Teardown(context.Background())
+
+	if len(first) != 5 {
+		t.Fatalf("first run: %v, want 5 points", times(first))
+	}
+
+	late := base.Add(4 * time.Second).Add(-2 * time.Minute)
+	writeAt(t, m, 99, late)
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	for _, ts := range times(readFor(ctx2, t, openSourceAt(ctx2, t, cfg, first[4].Position), 2*time.Second)) {
+		if ts == late.Format(time.RFC3339Nano) {
+			return
+		}
+	}
+
+	t.Fatal("the late point written before the crash was not delivered after the restart")
+}

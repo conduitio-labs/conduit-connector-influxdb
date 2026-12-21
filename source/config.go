@@ -41,10 +41,10 @@ type Config struct {
 	// it: about 35 bytes per point. Past the cap the source stops with
 	// influxdb.source.cursor_too_large instead of growing without bound.
 	MaxPointsPerTimestamp int `json:"cursor.maxPointsPerTimestamp" default:"1000"`
-	// How far back from the newest point it has read the source re-reads on
-	// every poll, to catch points written late with an older timestamp. A
-	// point written later than this behind the newest point read is never
-	// read (see ordering.guarantee). A longer lookback covers later writes;
+	// How far behind the newest point in InfluxDB a point may be written late.
+	// Every poll re-scans from the newest point at the previous poll minus
+	// this, so such a point is still read. A point written later than this
+	// behind the newest point may never be read (see ordering.guarantee). A longer lookback covers later writes;
 	// it costs re-read work on every poll and memory for the points of one
 	// window (see lookback.maxPoints), not position size.
 	Lookback time.Duration `json:"lookback" default:"5m"`
@@ -55,8 +55,8 @@ type Config struct {
 	LookbackMaxPoints int `json:"lookback.maxPoints" default:"200000"`
 	// Declares how points reach InfluxDB relative to the source:
 	// within-lookback means every point is written no later than lookback
-	// behind the newest point of its measurement the source has read. A point
-	// written later than that is never read. Required.
+	// behind the newest point of its measurement already in InfluxDB. A point
+	// written later than that may never be read. Required.
 	OrderingGuarantee string `json:"ordering.guarantee" validate:"required,inclusion=within-lookback"`
 }
 

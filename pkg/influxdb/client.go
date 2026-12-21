@@ -49,13 +49,18 @@ func (c *V2Client) Query(ctx context.Context, request *influxdbapi.QueryRequest)
 	// already emitted at that time) depends on this order: grouping by
 	// _field read one field at a time, so the stored time could be ahead of
 	// records of other fields that were never read (#26).
+	rng := "start: " + request.After.Format(time.RFC3339Nano)
+	if !request.Before.IsZero() {
+		rng += ", stop: " + request.Before.Format(time.RFC3339Nano)
+	}
+
 	query := fmt.Sprintf(`from(bucket: %s)
-	        |> range(start: %s)
+	        |> range(%s)
 	        |> filter(fn: (r) => r._measurement == %s)
 	        |> group()
 	        |> sort(columns: ["_time"])`,
 		fluxString(request.Bucket),
-		request.After.Format(time.RFC3339Nano),
+		rng,
 		fluxString(request.Measurement))
 
 	results, err := queryAPI.Query(ctx, query)
@@ -63,6 +68,42 @@ func (c *V2Client) Query(ctx context.Context, request *influxdbapi.QueryRequest)
 		return nil, fmt.Errorf("error quering influx: %w", err)
 	}
 	return &influxdbapi.QueryResponse{Result: results}, nil
+}
+
+// Newest returns the time of the newest point of a measurement: the last
+// point of each series, then the newest of those.
+func (c *V2Client) Newest(ctx context.Context, org, bucket, measurement string) (time.Time, bool, error) {
+	query := fmt.Sprintf(`from(bucket: %s)
+	        |> range(start: %s)
+	        |> filter(fn: (r) => r._measurement == %s)
+	        |> last()
+	        |> group()
+	        |> sort(columns: ["_time"], desc: true)
+	        |> limit(n: 1)`,
+		fluxString(bucket), time.Time{}.Format(time.RFC3339Nano), fluxString(measurement))
+
+	results, err := c.client.QueryAPI(org).Query(ctx, query)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("error querying the newest point: %w", err)
+	}
+	defer func() { _ = results.Close() }()
+
+	var (
+		newest time.Time
+		found  bool
+	)
+
+	for results.Next() {
+		if t := results.Record().Time(); !found || t.After(newest) {
+			newest, found = t, true
+		}
+	}
+
+	if err := results.Err(); err != nil {
+		return time.Time{}, false, fmt.Errorf("error reading the newest point: %w", err)
+	}
+
+	return newest, found, nil
 }
 
 func (c *V2Client) WriteAPI(org, bucket string) api.WriteAPIBlocking {

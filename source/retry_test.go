@@ -43,6 +43,10 @@ func (f *fakeClient) Query(context.Context, *api.QueryRequest) (*api.QueryRespon
 	return &api.QueryResponse{Result: influxapi.NewQueryTableResult(io.NopCloser(strings.NewReader("")))}, nil
 }
 
+func (f *fakeClient) Newest(context.Context, string, string, string) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
+
 func (f *fakeClient) WriteAPI(string, string) influxapi.WriteAPIBlocking { return nil }
 func (f *fakeClient) Close()                                             {}
 

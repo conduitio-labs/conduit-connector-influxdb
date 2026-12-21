@@ -107,6 +107,7 @@ func TestPosition_DoneSetSkipsOnlyEmittedPoints(t *testing.T) {
 func TestPosition_OutOfOrderRefused(t *testing.T) {
 	at, _ := time.Parse(time.RFC3339Nano, "2026-06-01T00:00:02Z")
 	w, _ := newTestWorker(Cursor{Time: at})
+	w.passBase = at
 
 	err := w.handleResult(context.Background(), response(row("2026-06-01T00:00:01Z", "1", "f1", "a")))
 	if !errors.Is(err, ErrResultsOutOfOrder) {
@@ -229,30 +230,190 @@ func TestPosition_LookbackCap(t *testing.T) {
 	}
 }
 
-// The dedup set is pruned once per poll to the window, oldest first.
+// storeClient is an in-memory measurement: field1 points of host a, one
+// per time. Query returns [After, Before) in time order.
+type storeClient struct {
+	fakeClient
+	points []time.Time
+}
+
+func (c *storeClient) Query(_ context.Context, r *api.QueryRequest) (*api.QueryResponse, error) {
+	var rows []string
+
+	for i, ts := range c.points {
+		if ts.Before(r.After) || (!r.Before.IsZero() && !ts.Before(r.Before)) {
+			continue
+		}
+
+		rows = append(rows, row(ts.Format(time.RFC3339Nano), strconv.Itoa(i), "f1", "a"))
+	}
+
+	return response(rows...), nil
+}
+
+func (c *storeClient) Newest(context.Context, string, string, string) (time.Time, bool, error) {
+	if len(c.points) == 0 {
+		return time.Time{}, false, nil
+	}
+
+	return c.points[len(c.points)-1], true, nil
+}
+
+func secs(n int) time.Time { return time.Date(2026, 6, 1, 0, 0, n, 0, time.UTC) }
+
+func storeOf(n int) *storeClient {
+	c := &storeClient{}
+	for i := 0; i < n; i++ {
+		c.points = append(c.points, secs(i))
+	}
+
+	return c
+}
+
+// The dedup set holds only points a later pass can read again: from the
+// next floor (newest - lookback) on. A backlog read in one pass (a new
+// measurement, or the catch-up after downtime) does not fill it.
 func TestWorker_SeenBoundedByWindow(t *testing.T) {
 	w, ch := newTestWorker(Cursor{})
-	w.lookback, w.maxSeen = 3*time.Second, 1000
+	w.client, w.lookback, w.maxSeen = storeOf(40), 3*time.Second, 1000
 
 	go func() {
 		for range ch {
 		}
 	}()
 
-	var rows []string
-	for i := 0; i < 40; i++ {
-		rows = append(rows, row(time.Date(2026, 6, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339Nano), "1", "f1", "a"))
-	}
-
-	if err := w.handleResult(context.Background(), response(rows...)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := w.handleResult(context.Background(), response()); err != nil { // the next poll prunes
+	if err := w.processRequest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	if n := w.seen.len(); n == 0 || n > 4 {
 		t.Fatalf("the dedup set holds %d points for a 3s window of points 1s apart, want at most 4", n)
 	}
+}
+
+// After a restart the records read before the re-scan completes keep the old
+// floor, and re-scan records move it to min(their time, newest - lookback).
+func TestPosition_FloorMovesOnlyInRescan(t *testing.T) {
+	w, _ := newTestWorker(Cursor{Time: secs(10), Floor: secs(0)})
+	w.client, w.lookback, w.resume = storeOf(21), 5*time.Second, true
+	ch := make(chan opencdc.Record, 64)
+	w.ch = ch
+
+	if err := w.processRequest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	close(ch)
+
+	var floors []string
+	for r := range ch {
+		c, err := ParseSDKPosition(r.Position)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		floors = append(floors, c.Cursors["m"].Floor.Format("05"))
+	}
+
+	// 10..20 first (floor 00), then the re-scan of 00..10 (floor = time; 10
+	// again, as the position names no point done at it).
+	want := "00 00 00 00 00 00 00 00 00 00 00 00 01 02 03 04 05 06 07 08 09 10"
+	if got := strings.Join(floors, " "); got != want {
+		t.Fatalf("floors %s, want %s", got, want)
+	}
+
+	if !w.cursor.Floor.Equal(secs(15)) {
+		t.Fatalf("floor after the poll %s, want 00:00:15", w.cursor.Floor.Format(time.TimeOnly))
+	}
+}
+
+// restartReading starts a worker from c, takes n records, and stops it: a
+// restart as frequent as a pipeline that crashes after every n records.
+func restartReading(t *testing.T, store *storeClient, c Cursor, lookback time.Duration, n int) []opencdc.Record {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w, _ := newTestWorker(c)
+	w.client, w.lookback, w.resume = store, lookback, !c.Time.IsZero()
+	w.ch = make(chan opencdc.Record)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = w.processRequest(ctx)
+	}()
+
+	var out []opencdc.Record
+	for len(out) < n {
+		select {
+		case r := <-w.ch:
+			out = append(out, r)
+		case <-done:
+			cancel()
+
+			return out
+		}
+	}
+
+	cancel()
+	<-done
+
+	return out
+}
+
+// With a 5m window and a restart after every 2 records, the source still
+// reaches every point: each restart reads the points newer than its position
+// before re-scanning the window.
+func TestPosition_FrequentRestartsMakeProgress(t *testing.T) {
+	store := storeOf(40)
+	seen := map[string]bool{}
+
+	var c Cursor
+
+	for i := 0; i < 40 && len(seen) < 40; i++ {
+		recs := restartReading(t, store, c, 5*time.Minute, 2)
+		for _, r := range recs {
+			seen[r.Metadata["timestamp"]] = true
+		}
+
+		if len(recs) == 0 {
+			break
+		}
+
+		p, err := ParseSDKPosition(recs[len(recs)-1].Position)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c = p.Cursors["m"].clone()
+	}
+
+	if len(seen) != 40 {
+		t.Fatalf("reached %d of 40 points with a restart every 2 records", len(seen))
+	}
+}
+
+// A point written late, inside the window, after the record the position
+// comes from and before a crash, is delivered after the restart.
+func TestPosition_LateWriteBeforeCrashDelivered(t *testing.T) {
+	store := storeOf(10)
+	first := restartReading(t, store, Cursor{}, 5*time.Minute, 10)
+
+	p, err := ParseSDKPosition(first[9].Position)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	late := secs(9).Add(-2 * time.Minute) // 00:00:09 - 2m: before every point, inside the window
+	store.points = append([]time.Time{late}, store.points...)
+
+	for _, r := range restartReading(t, store, p.Cursors["m"].clone(), 5*time.Minute, 100) {
+		if r.Metadata["timestamp"] == late.Format(time.RFC3339Nano) {
+			return
+		}
+	}
+
+	t.Fatal("the late point written before the crash was not delivered after the restart")
 }

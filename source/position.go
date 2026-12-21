@@ -67,10 +67,17 @@ var (
 type Cursor struct {
 	Time time.Time `json:"time"`
 	Done []string  `json:"done,omitempty"`
+	// Floor is where a restart re-scans from to catch late writes. Every
+	// point with a time from Floor up to the record that carries this
+	// position, that was in InfluxDB when the pass reading it began, has been
+	// emitted; a point written later has a time at or after the floor the
+	// pass computed from the newest point in InfluxDB (see Worker.pass). Floor
+	// only moves forward. Zero means re-scan from the beginning.
+	Floor time.Time `json:"floor,omitzero"`
 }
 
 func (c Cursor) clone() Cursor {
-	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...)}
+	return Cursor{Time: c.Time, Done: append([]string(nil), c.Done...), Floor: c.Floor}
 }
 
 // Position is the source position: one cursor per measurement. It also

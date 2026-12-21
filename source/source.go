@@ -68,7 +68,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	// guard: ordering-declared tests=TestSource_OrderingUndeclaredRefused
 	if s.config.OrderingGuarantee != GuaranteeWithinLookback {
 		return fmt.Errorf("%w: set ordering.guarantee: %s to declare that every point is written no later than "+
-			"lookback (%s) behind the newest point the source has read; a point written later is never read",
+			"lookback (%s) behind the newest point already in InfluxDB; a point written later may never be read",
 			ErrOrderingUndeclared, GuaranteeWithinLookback, s.config.Lookback)
 	}
 

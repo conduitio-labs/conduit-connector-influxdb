@@ -49,8 +49,17 @@ type Worker struct {
 	// seen is the in-memory dedup set of the window, capped at maxSeen.
 	seen    *seenSet
 	maxSeen int
-	// passBase is the start of the window of the current poll.
+	// passBase is the start of the range the current pass reads.
 	passBase time.Time
+	// nextFloor is the floor once the current poll's re-scan completes: the
+	// newest point in InfluxDB before the poll, minus lookback. A point
+	// written after that has a time at or after it (the declared guarantee).
+	nextFloor time.Time
+	// rescan is true while the current pass re-scans from the floor; only a
+	// re-scan moves the floor.
+	rescan bool
+	// resume is true until the first poll after a start from a position.
+	resume bool
 }
 
 // NewWorker create a new worker goroutine and starts polling elasticsearch for new records.
@@ -88,6 +97,7 @@ func NewWorker(
 		retries:         retries,
 		maxPerTimestamp: maxPerTimestamp,
 		lookback:        lookback,
+		resume:          !cursor.Time.IsZero(),
 		seen:            newSeenSet(),
 		maxSeen:         maxSeen,
 	}
@@ -138,34 +148,62 @@ func (w *Worker) start(ctx context.Context) {
 }
 
 func (w *Worker) processRequest(ctx context.Context) error {
-	request := &api.QueryRequest{
+	newest, ok, err := w.client.Newest(ctx, w.organization, w.bucket, w.measurement)
+	if err != nil {
+		return fmt.Errorf("measurement %q: %w", w.measurement, err)
+	}
+
+	// A point written from now on is at most lookback behind the newest
+	// point in InfluxDB, so at or after newest - lookback.
+	w.nextFloor = w.cursor.Floor
+	if f := newest.Add(-w.lookback); ok && f.After(w.nextFloor) {
+		w.nextFloor = f
+	}
+
+	if w.resume {
+		// After a restart, first read the points newer than the position, so
+		// every restart makes progress however often it happens. Then re-scan
+		// from the floor up to the position's time, for late writes; the
+		// floor stays put until that re-scan completes.
+		// guard: resume-new-points-first tests=TestPosition_FrequentRestartsMakeProgress|TestSource_FrequentRestartsMakeProgress
+		t0 := w.cursor.Time
+		if err := w.pass(ctx, t0, time.Time{}, false); err != nil {
+			return err
+		}
+
+		// guard: resume-rescan tests=TestPosition_LateWriteBeforeCrashDelivered|TestSource_LateWriteBeforeCrashDelivered
+		if err := w.pass(ctx, w.cursor.Floor, t0.Add(time.Nanosecond), true); err != nil {
+			return err
+		}
+
+		w.resume = false
+	} else if err := w.pass(ctx, w.cursor.Floor, time.Time{}, true); err != nil {
+		return err
+	}
+
+	w.cursor.Floor = w.nextFloor
+
+	return nil
+}
+
+// pass reads [from, before) (before zero: up to now) and emits the points not
+// yet emitted. rescan says whether the records it emits may move the floor.
+func (w *Worker) pass(ctx context.Context, from, before time.Time, rescan bool) error {
+	response, err := w.client.Query(ctx, &api.QueryRequest{
 		Organization: w.organization,
 		Bucket:       w.bucket,
 		Measurement:  w.measurement,
-		After:        w.windowStart(),
-	}
-
-	response, err := w.client.Query(ctx, request)
+		After:        from,
+		Before:       before,
+	})
 	if err != nil {
 		return fmt.Errorf("error client query: %w", err)
 	}
 	defer func() { _ = response.Result.Close() }()
 
-	if err := w.handleResult(ctx, response); err != nil {
-		return err
-	}
+	w.passBase, w.rescan = from, rescan
 
-	return nil
-}
-
-// windowStart is the start of the lookback window behind cursor.Time, or the
-// zero time (read everything) for a measurement that has read nothing.
-func (w *Worker) windowStart() time.Time {
-	if w.cursor.Time.IsZero() {
-		return time.Time{}
-	}
-
-	return w.cursor.Time.Add(-w.lookback)
+	return w.handleResult(ctx, response)
 }
 
 // point is one record of a poll, taken out of the result.
@@ -182,10 +220,11 @@ type point struct {
 // sorted by ID here, so the replay progress (Replay) names a prefix of that
 // order.
 func (w *Worker) handleResult(ctx context.Context, response *api.QueryResponse) error {
-	// Points that left the window cannot be read again; drop them from the
-	// dedup set once per poll, oldest first.
-	w.passBase = w.windowStart()
-	w.seen.pruneBefore(w.passBase.UnixNano())
+	// No later pass reads a point before this pass's start; drop those from
+	// the dedup set, oldest first.
+	if w.rescan {
+		w.seen.pruneBefore(w.passBase.UnixNano())
+	}
 
 	var (
 		group []point
@@ -264,7 +303,7 @@ func (w *Worker) emitOne(ctx context.Context, p point) error {
 	}
 
 	if w.doneAtTime(p) {
-		w.seen.add(k, p.ts.UnixNano())
+		w.remember(k, p.ts)
 
 		return nil
 	}
@@ -303,7 +342,7 @@ func (w *Worker) emitOne(ctx context.Context, p point) error {
 	}
 
 	w.cursor = next
-	w.seen.add(k, p.ts.UnixNano())
+	w.remember(k, p.ts)
 
 	return nil
 }
@@ -311,11 +350,11 @@ func (w *Worker) emitOne(ctx context.Context, p point) error {
 // cursorAfter is the position cursor once p is emitted: the newest time and
 // the points emitted at exactly it (capped). A late point leaves it unchanged.
 func (w *Worker) cursorAfter(p point) (Cursor, error) {
-	next := Cursor{Time: w.cursor.Time, Done: w.cursor.Done}
+	next := Cursor{Time: w.cursor.Time, Done: w.cursor.Done, Floor: w.cursor.Floor}
 
 	switch {
 	case p.ts.After(w.cursor.Time):
-		next = Cursor{Time: p.ts, Done: []string{p.id}}
+		next = Cursor{Time: p.ts, Done: []string{p.id}, Floor: w.cursor.Floor}
 	case p.ts.Equal(w.cursor.Time):
 		// guard: cursor-cap tests=TestPosition_CursorCap
 		if len(w.cursor.Done) >= w.maxPerTimestamp {
@@ -325,6 +364,19 @@ func (w *Worker) cursorAfter(p point) (Cursor, error) {
 		}
 
 		next.Done = append(append([]string(nil), w.cursor.Done...), p.id)
+	}
+
+	// In a re-scan every point from the floor up to p that was in InfluxDB
+	// when the pass began is now emitted, and a point written later is at or
+	// after nextFloor, so a restart can re-scan from min(p, nextFloor).
+	// guard: floor-moves-in-rescan tests=TestPosition_FloorMovesOnlyInRescan|TestPosition_LateWriteBeforeCrashDelivered
+	if w.rescan {
+		// Both are at or after the current floor: p is read from it, and
+		// nextFloor starts from it. So the floor only moves forward.
+		next.Floor = p.ts
+		if w.nextFloor.Before(p.ts) {
+			next.Floor = w.nextFloor
+		}
 	}
 
 	return next, nil
@@ -346,4 +398,13 @@ func (w *Worker) doneAtTime(p point) bool {
 // nanoseconds and its recordID.
 func doneKey(ts time.Time, id string) string {
 	return fmt.Sprintf("%d/%s", ts.UnixNano(), id)
+}
+
+// remember adds a point to the dedup set if a later pass can read it again:
+// later passes start at nextFloor or after.
+func (w *Worker) remember(k string, ts time.Time) {
+	// guard: seen-from-next-floor tests=TestWorker_SeenBoundedByWindow
+	if !ts.Before(w.nextFloor) {
+		w.seen.add(k, ts.UnixNano())
+	}
 }

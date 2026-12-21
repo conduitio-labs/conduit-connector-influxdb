@@ -13,24 +13,31 @@ downstream resources via Conduit.
 ### Position, resume and late writes
 
 The source reads each measurement in time order, across every field and series; the points of one timestamp are emitted
-in a fixed order. Every poll re-reads a window of `lookback` (default `5m`) behind the newest point it has read, so a
-point written late with an older timestamp inside that window is still read. While the source runs, it remembers the
-points it emitted in that window, in memory only, and does not emit them again. That memory is about 140 bytes per
-point (measured), so a 5m window at 1,000 points a second holds about 42 MB per measurement; `lookback.maxPoints`
-(default 200,000) caps it, and past the cap the source stops with `influxdb.source.lookback_window_too_large`: shorten
-`lookback`, or split the data across more measurements.
+in a fixed order. Every poll re-scans from a floor: the newest point in InfluxDB at the start of the previous poll,
+minus `lookback` (default `5m`). So a point written late with an older timestamp, no more than `lookback` behind the
+newest point already in InfluxDB, is still read. While the source runs, it remembers the points it emitted from the next
+floor on, in memory only, and does not emit them again. That memory is about 140 bytes per point (measured), so a 5m
+window at 1,000 points a second holds about 42 MB per measurement; `lookback.maxPoints` (default 200,000) caps it, and
+past the cap the source stops with `influxdb.source.lookback_window_too_large`: shorten `lookback`, or split the data
+across more measurements. A backlog (a new measurement, or the catch-up after downtime) is not held in that memory.
 
-The position holds, per measurement, the newest point time and the points emitted at exactly that time (at most
-`cursor.maxPointsPerTimestamp`, default 1,000; past it the source stops with `influxdb.source.cursor_too_large`). After a
-restart the source re-reads the window behind that time: points emitted before the restart and inside the window are
-emitted again (at-least-once), and no point that was not emitted is skipped.
+The position holds, per measurement, the newest point time, the points emitted at exactly that time (at most
+`cursor.maxPointsPerTimestamp`, default 1,000; past it the source stops with `influxdb.source.cursor_too_large`), and the
+re-scan floor. After a restart the source first reads the points newer than the position, so every restart makes
+progress however often it happens, then re-scans from the floor up to the position's time to catch late writes. The
+floor moves forward only as a re-scan completes. No point that was not emitted is skipped.
+
+**Duplicates after a restart.** The re-scan emits again the points between the floor and the position's time
+(at-least-once). Normally that is one `lookback` window. If restarts keep interrupting the re-scan, the floor stays
+where it was while new points are read, so each restart can emit again every point between the floor and the newest
+point read: at most the points in `[floor, newest]` per restart.
 
 **You must declare how late points can be written.** Set `ordering.guarantee: within-lookback` to declare that every
-point is written no later than `lookback` behind the newest point of its measurement that the source has read. Without it
+point is written no later than `lookback` behind the newest point of its measurement already in InfluxDB. Without it
 the source refuses to start (`influxdb.source.ordering_undeclared`, or a configuration error). A point written later than
-that, with a timestamp older than the window, is outside the guarantee and is never read: size `lookback` to the latest a
-write can arrive in your system (edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each
-poll then re-reads more points, the window takes more memory, and a restart re-emits more points.
+that is outside the guarantee and may never be read: size `lookback` to the latest a write can arrive in your system
+(edge buffers, batch backfills, replays). A longer `lookback` covers later writes; each poll then re-reads more points,
+the window takes more memory, and a restart re-emits more points.
 
 Positions written by v0.1.0 hold only a timestamp. That version read one field at a time, so records of other fields
 older than that timestamp may never have been read, and resuming from it can skip them. The source refuses such a
@@ -65,8 +72,8 @@ pipelines:
           measurements.*: ""
           # Declares how points reach InfluxDB relative to the source:
           # within-lookback means every point is written no later than lookback
-          # behind the newest point of its measurement the source has read. A
-          # point written later than that is never read. Required.
+          # behind the newest point of its measurement already in InfluxDB. A
+          # point written later than that may never be read. Required.
           # Type: string
           # Required: yes
           ordering.guarantee: ""
@@ -91,12 +98,13 @@ pipelines:
           # Type: int
           # Required: no
           cursor.maxPointsPerTimestamp: "1000"
-          # How far back from the newest point it has read the source re-reads
-          # on every poll, to catch points written late with an older timestamp.
-          # A point written later than this behind the newest point read is
-          # never read (see ordering.guarantee). A longer lookback covers later
-          # writes; it costs re-read work on every poll and memory for the
-          # points of one window (see lookback.maxPoints), not position size.
+          # How far behind the newest point in InfluxDB a point may be written
+          # late. Every poll re-scans from the newest point at the previous poll
+          # minus this, so such a point is still read. A point written later
+          # than this behind the newest point may never be read (see
+          # ordering.guarantee). A longer lookback covers later writes; it costs
+          # re-read work on every poll and memory for the points of one window
+          # (see lookback.maxPoints), not position size.
           # Type: duration
           # Required: no
           lookback: "5m"
